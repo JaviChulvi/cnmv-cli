@@ -7,12 +7,12 @@ import os
 import subprocess
 import time
 from datetime import UTC, datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
 SMOKE_TIMEOUT = 16 * 60
-RETRY_DELAY = 60
+RETRY_DELAYS = (60, 180)
 
 
 @pytest.fixture
@@ -26,8 +26,10 @@ def cli_process(monkeypatch):
     return process, sleep, now
 
 
-@pytest.mark.parametrize("recovers", [True, False])
-def test_run_cli_retries_transient_failure_once(cli_process, capsys, recovers) -> None:
+@pytest.mark.parametrize("recovery_attempt", [2, 3, None])
+def test_run_cli_retries_transient_failure(
+    cli_process, capsys, tmp_path, recovery_attempt
+) -> None:
     process, sleep, now = cli_process
     failure = subprocess.CompletedProcess(
         ["cnmv"],
@@ -36,17 +38,56 @@ def test_run_cli_retries_transient_failure_once(cli_process, capsys, recovers) -
         "Error: CNMV request failed: [retryable] ReadTimeout at https://www.cnmv.es/",
     )
     success = subprocess.CompletedProcess(["cnmv"], 0, "result", "")
-    process.side_effect = [failure, success if recovers else failure]
-    if recovers:
-        assert run_cli("filing", "list", deadline=120) == "result"
+    summary = tmp_path / "summary.md"
+    if recovery_attempt == 2:
+        process.side_effect = [failure, success]
+        expected_sleeps = [call(60)]
+        expected_timeouts = [360, 300]
     else:
-        with pytest.raises(pytest.fail.Exception, match="attempt 2/2.*ReadTimeout"):
-            run_cli("filing", "list", deadline=120)
-    assert process.call_count == 2
-    sleep.assert_called_once_with(60)
-    assert [call.kwargs["timeout"] for call in process.call_args_list] == [120, 60]
-    assert now[0] == 60
-    assert "Attempt 1/2 finished in 0.0s, exit=1" in capsys.readouterr().out
+        process.side_effect = [
+            failure,
+            failure,
+            success if recovery_attempt else failure,
+        ]
+        expected_sleeps = [call(60), call(180)]
+        expected_timeouts = [360, 300, 120]
+
+    if recovery_attempt is not None:
+        assert (
+            run_cli(
+                "filing",
+                "list",
+                deadline=360,
+                timeout=360,
+                summary_path=str(summary),
+            )
+            == "result"
+        )
+    else:
+        with pytest.raises(pytest.fail.Exception, match="attempt 3/3.*ReadTimeout"):
+            run_cli(
+                "filing",
+                "list",
+                deadline=360,
+                timeout=360,
+                summary_path=str(summary),
+            )
+    assert sleep.call_args_list == expected_sleeps
+    assert [c.kwargs["timeout"] for c in process.call_args_list] == expected_timeouts
+    assert now[0] == sum(c.args[0] for c in expected_sleeps)
+    out = capsys.readouterr().out
+    assert "Attempt 1/3 finished in 0.0s, exit=1" in out
+    assert "Retrying in 60s:" in out
+    if recovery_attempt != 2:
+        assert "Retrying in 180s:" in out
+    summary_text = summary.read_text(encoding="utf-8")
+    if recovery_attempt is not None:
+        assert (
+            f"| cnmv filing list | {recovery_attempt}/3 | 0.0s | "
+            "exit 0 (recovered after retry) |" in summary_text
+        )
+    else:
+        assert "recovered after retry" not in summary_text
 
 
 @pytest.mark.parametrize(
@@ -61,7 +102,7 @@ def test_run_cli_retries_transient_failure_once(cli_process, capsys, recovers) -
 def test_run_cli_does_not_retry_permanent_errors(cli_process, error) -> None:
     process, sleep, _ = cli_process
     process.return_value = subprocess.CompletedProcess(["cnmv"], 1, "", error)
-    with pytest.raises(pytest.fail.Exception, match="attempt 1/2 failed"):
+    with pytest.raises(pytest.fail.Exception, match="attempt 1/3 failed"):
         run_cli("filing", "list", deadline=60)
     process.assert_called_once()
     sleep.assert_not_called()
@@ -95,15 +136,21 @@ def test_run_cli_shares_deadline_between_commands(cli_process) -> None:
     assert [call.kwargs["timeout"] for call in process.call_args_list] == [10, 5]
 
 
-def test_run_cli_does_not_sleep_past_deadline(cli_process) -> None:
+@pytest.mark.parametrize(
+    ("deadline", "expected_calls", "expected_sleeps"),
+    [(60, 1, []), (240, 2, [call(60)])],
+)
+def test_run_cli_does_not_sleep_past_deadline(
+    cli_process, deadline, expected_calls, expected_sleeps
+) -> None:
     process, sleep, _ = cli_process
     process.return_value = subprocess.CompletedProcess(
         ["cnmv"], 1, "", "Error: CNMV request failed: [retryable] ReadTimeout"
     )
     with pytest.raises(pytest.fail.Exception, match="deadline leaves no time to retry"):
-        run_cli("filing", "list", deadline=60)
-    process.assert_called_once()
-    sleep.assert_not_called()
+        run_cli("filing", "list", deadline=deadline)
+    assert process.call_count == expected_calls
+    assert sleep.call_args_list == expected_sleeps
 
 
 def write_summary(path: str | None, text: str) -> None:
@@ -120,7 +167,8 @@ def run_cli(
 ) -> str:
     command = ["cnmv", *arguments]
     stage = " ".join(command[:3])
-    for attempt in range(1, 3):
+    attempts = len(RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
         started = time.monotonic()
         remaining = deadline - started
         if remaining <= 0:
@@ -130,7 +178,7 @@ def run_cli(
             pytest.fail(f"Live CNMV deadline exhausted before {' '.join(command)}")
         attempt_timeout = min(timeout, remaining)
         print(
-            f"Running {' '.join(command)} (attempt {attempt}/2, "
+            f"Running {' '.join(command)} (attempt {attempt}/{attempts}, "
             f"timeout={attempt_timeout:.1f}s)",
             flush=True,
         )
@@ -145,38 +193,42 @@ def run_cli(
         except subprocess.TimeoutExpired as exc:
             write_summary(
                 summary_path,
-                f"| {stage} | {attempt}/2 | {time.monotonic() - started:.1f}s "
+                f"| {stage} | {attempt}/{attempts} | {time.monotonic() - started:.1f}s "
                 "| TimeoutExpired |",
             )
             pytest.fail(
-                f"{' '.join(command)} attempt {attempt}/2: TimeoutExpired after "
+                f"{' '.join(command)} attempt {attempt}/{attempts}: TimeoutExpired after "
                 f"{time.monotonic() - started:.1f}s (limit={attempt_timeout:.1f}s); "
                 f"stdout={exc.stdout!r}; stderr={exc.stderr!r}"
             )
         elapsed = time.monotonic() - started
         print(
-            f"Attempt {attempt}/2 finished in {elapsed:.1f}s, exit={result.returncode}",
+            f"Attempt {attempt}/{attempts} finished in {elapsed:.1f}s, "
+            f"exit={result.returncode}",
             flush=True,
         )
         outcome = f"exit {result.returncode}"
-        if result.returncode == 0 and attempt == 2:
+        if result.returncode == 0 and attempt > 1:
             outcome += " (recovered after retry)"
         write_summary(
-            summary_path, f"| {stage} | {attempt}/2 | {elapsed:.1f}s | {outcome} |"
+            summary_path,
+            f"| {stage} | {attempt}/{attempts} | {elapsed:.1f}s | {outcome} |",
         )
         if result.returncode == 0:
             return result.stdout
         error = result.stderr or result.stdout
-        if attempt == 1 and result.stderr.startswith(
+        if attempt < attempts and result.stderr.startswith(
             "Error: CNMV request failed: [retryable] "
         ):
-            if deadline - time.monotonic() <= RETRY_DELAY:
+            delay = RETRY_DELAYS[attempt - 1]
+            if deadline - time.monotonic() <= delay:
                 pytest.fail(f"Live CNMV deadline leaves no time to retry: {error}")
-            print(f"Retrying in {RETRY_DELAY}s: {error}", flush=True)
-            time.sleep(RETRY_DELAY)
+            print(f"Retrying in {delay}s: {error}", flush=True)
+            time.sleep(delay)
             continue
         pytest.fail(
-            f"{' '.join(command)} attempt {attempt}/2 failed after {elapsed:.1f}s: {error}"
+            f"{' '.join(command)} attempt {attempt}/{attempts} failed after "
+            f"{elapsed:.1f}s: {error}"
         )
 
 
@@ -190,7 +242,7 @@ def test_live_list_download_and_compare(tmp_path) -> None:
     write_summary(
         summary_path,
         "### Live CNMV command attempts\n\n"
-        f"Retry delay: {RETRY_DELAY}s; "
+        f"Retry delays: {', '.join(f'{delay}s' for delay in RETRY_DELAYS)}; "
         f"shared smoke budget: {SMOKE_TIMEOUT // 60} minutes.\n\n"
         "| Command | Attempt | Duration | Process result |\n"
         "| --- | --- | --- | --- |",
