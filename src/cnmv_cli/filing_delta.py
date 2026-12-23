@@ -10,6 +10,7 @@ import sqlite3
 import struct
 import tempfile
 from collections.abc import Sequence
+from enum import StrEnum
 from itertools import zip_longest
 from pathlib import Path
 
@@ -18,14 +19,28 @@ from lxml import etree, html
 
 from ._http import CacheMode
 from .download import download_document
+from .filings import FilingRole, fetch_filings, filter_filings
+from .xbrl import (
+    HTML_MEDIA_TYPES,
+    ZIP_MEDIA_TYPES,
+    extract_facts,
+    extract_report_from_zip,
+    is_zip_bytes,
+    read_capped_bytes,
+)
 
 _DIMENSIONS = 128
 _MAX_CHUNK_CHARS = 600
 _MAX_REPORTED_CHANGES = 100
 _DB_FILENAME = "delta.sqlite3"
 _VEC_STRUCT = struct.Struct(f"<{_DIMENSIONS}d")
-_HTML_TYPES = {"application/xhtml+xml", "text/html"}
+_ALLOWED_TYPES = HTML_MEDIA_TYPES | ZIP_MEDIA_TYPES
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+
+class CompareMode(StrEnum):
+    text = "text"
+    blocks = "blocks"
 _BLOCK_NAMES = {
     "article",
     "div",
@@ -147,8 +162,14 @@ def _visible_chunks(content: bytes) -> list[str]:
 
 
 def _document_details(provenance: dict[str, object]) -> dict[str, object]:
+    if "final_url" in provenance:
+        return {
+            "url": provenance["final_url"],
+            "sha256": provenance["sha256"],
+            "byte_count": provenance["byte_count"],
+        }
     return {
-        "url": provenance["final_url"],
+        "path": provenance["path"],
         "sha256": provenance["sha256"],
         "byte_count": provenance["byte_count"],
     }
@@ -226,7 +247,12 @@ def _store_document(
         conn.execute(
             "INSERT INTO documents (document_sha256, document_url, byte_count, chunk_count) "
             "VALUES (?, ?, ?, ?)",
-            (document_hash, str(provenance["final_url"]), byte_count, len(chunks)),
+            (
+                document_hash,
+                str(provenance.get("final_url") or provenance["path"]),
+                byte_count,
+                len(chunks),
+            ),
         )
         conn.executemany(
             "INSERT INTO chunks (document_sha256, chunk_index, text, embedding) "
@@ -254,41 +280,212 @@ def _closest_chunk(
     return best_text, round(max(0.0, 1.0 - best_dot), 6)
 
 
-def compare_filings(
-    older_url: str,
-    newer_url: str,
-    database: Path,
+def resolve_year_urls(
+    nif: str,
+    older_year: int,
+    newer_year: int,
     *,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[str, str]:
+    if not (1 <= older_year <= 9999 and 1 <= newer_year <= 9999):
+        raise ValueError("years must be between 1 and 9999")
+    if older_year >= newer_year:
+        raise ValueError("older year must be less than newer year")
+    filings = fetch_filings(nif, transport=transport)
+
+    def pick(year: int) -> str:
+        for role in (FilingRole.consolidated_xhtml, FilingRole.consolidated_zip):
+            matches = filter_filings(filings, year=year, role=role, latest=1)
+            if matches:
+                docs = matches[0].get("documents")
+                if isinstance(docs, list):
+                    for doc in docs:
+                        if isinstance(doc, dict) and doc.get("role") == role.value:
+                            return str(doc["url"])
+        raise UnsupportedDocumentError(
+            f"no consolidated_xhtml or consolidated_zip filing found for {nif} in {year}"
+        )
+
+    return pick(older_year), pick(newer_year)
+
+
+def _load_source(
+    url: str | None,
+    file_path: Path | None,
+    directory: Path,
+    stem: str,
+    *,
+    cache_mode: CacheMode | str,
+    cache_dir: Path | None,
+    transport: httpx.BaseTransport | None,
+) -> tuple[dict[str, object], bytes]:
+    if url is not None:
+        dest = directory / stem
+        provenance = download_document(
+            url,
+            dest,
+            cache_mode=cache_mode,
+            cache_dir=cache_dir,
+            transport=transport,
+        )
+        media_type = str(provenance.get("content_type") or "").split(";", 1)[0].strip()
+        if media_type.casefold() not in _ALLOWED_TYPES:
+            raise UnsupportedDocumentError(
+                f"unsupported content type: {provenance.get('content_type') or 'missing'}"
+            )
+        raw = dest.read_bytes()
+        report_bytes = (
+            extract_report_from_zip(raw)
+            if media_type.casefold() in ZIP_MEDIA_TYPES
+            else raw
+        )
+        return provenance, report_bytes
+
+    assert file_path is not None
+    raw, sha256 = read_capped_bytes(file_path)
+    report_bytes = (
+        extract_report_from_zip(raw) if is_zip_bytes(raw, path=file_path) else raw
+    )
+    return (
+        {"path": str(file_path), "sha256": sha256, "byte_count": len(raw)},
+        report_bytes,
+    )
+
+
+_BlockKey = tuple[str, tuple[tuple[str, str], ...]]
+
+
+def _block_map(
+    report_bytes: bytes, sha256: str, label: str
+) -> dict[_BlockKey, tuple[str, dict[str, str], str]]:
+    grouped: dict[_BlockKey, tuple[str, dict[str, str], list[str]]] = {}
+    for fact in extract_facts(
+        report_bytes,
+        document_sha256=sha256,
+        kind="block",
+        is_zip=False,
+        include_identity=True,
+    ):
+        text = str(fact["text"])
+        if not text:
+            continue
+        identity: _BlockKey = fact["_identity"]  # type: ignore[assignment]
+        entry = grouped.get(identity)
+        if entry is None:
+            grouped[identity] = (
+                str(fact["concept"]),
+                dict(fact["dimensions"]),  # type: ignore[arg-type]
+                [text],
+            )
+        else:
+            entry[2].append(text)
+    if not grouped:
+        raise UnsupportedDocumentError(
+            f"{label} document has no inline XBRL narrative blocks"
+        )
+    return {
+        key: (concept, dims, "\n".join(dict.fromkeys(parts)))
+        for key, (concept, dims, parts) in grouped.items()
+    }
+
+
+def _compare_blocks(
+    older_provenance: dict[str, object],
+    older_bytes: bytes,
+    newer_provenance: dict[str, object],
+    newer_bytes: bytes,
+) -> dict[str, object]:
+    older_blocks = _block_map(older_bytes, str(older_provenance["sha256"]), "older")
+    newer_blocks = _block_map(newer_bytes, str(newer_provenance["sha256"]), "newer")
+    changes: list[dict[str, object]] = []
+    change_count = 0
+    for key, (concept, dimensions, new_text) in newer_blocks.items():
+        older_entry = older_blocks.get(key)
+        older_text = older_entry[2] if older_entry is not None else None
+        if older_text == new_text:
+            continue
+        change_count += 1
+        if len(changes) < _MAX_REPORTED_CHANGES:
+            distance = (
+                1.0
+                if older_text is None
+                else round(
+                    max(0.0, 1.0 - _dot(_embedding(new_text), _embedding(older_text))),
+                    6,
+                )
+            )
+            changes.append(
+                {
+                    "concept": concept,
+                    "dimensions": dimensions,
+                    "new_text": new_text,
+                    "older_text": older_text,
+                    "distance": distance,
+                }
+            )
+    return {
+        "mode": CompareMode.blocks.value,
+        "older": _document_details(older_provenance),
+        "newer": _document_details(newer_provenance),
+        "change_count": change_count,
+        "changes": changes,
+    }
+
+
+def compare_filings(
+    older_url: str | None = None,
+    newer_url: str | None = None,
+    database: Path = Path(".cnmv-filing-delta"),
+    *,
+    older_file: Path | None = None,
+    newer_file: Path | None = None,
+    mode: CompareMode | str = CompareMode.text,
     cache_mode: CacheMode | str = CacheMode.off,
     cache_dir: Path | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, object]:
-    """Download, persist in SQLite, and compare two explicitly selected HTML filings."""
-    database.mkdir(parents=True, exist_ok=True)
+    """Compare two CNMV XHTML/HTML or ESEF ZIP filings in text or blocks mode."""
+    compare_mode = CompareMode(mode)
+    has_urls = older_url is not None or newer_url is not None
+    has_files = older_file is not None or newer_file is not None
+    if (
+        has_urls == has_files
+        or (has_urls and (older_url is None or newer_url is None))
+        or (has_files and (older_file is None or newer_file is None))
+    ):
+        raise ValueError(
+            "provide either older_url/newer_url or older_file/newer_file"
+        )
+
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
-        older_provenance = download_document(
+        older_provenance, older_bytes = _load_source(
             older_url,
-            directory / "older.xhtml",
+            older_file,
+            directory,
+            "older",
             cache_mode=cache_mode,
             cache_dir=cache_dir,
             transport=transport,
         )
-        newer_provenance = download_document(
+        newer_provenance, newer_bytes = _load_source(
             newer_url,
-            directory / "newer.xhtml",
+            newer_file,
+            directory,
+            "newer",
             cache_mode=cache_mode,
             cache_dir=cache_dir,
             transport=transport,
         )
-        for provenance in (older_provenance, newer_provenance):
-            media_type = str(provenance.get("content_type") or "").split(";", 1)[0]
-            if media_type.casefold() not in _HTML_TYPES:
-                raise UnsupportedDocumentError(
-                    f"unsupported content type: {provenance.get('content_type') or 'missing'}"
-                )
-        older_chunks = _visible_chunks((directory / "older.xhtml").read_bytes())
-        newer_chunks = _visible_chunks((directory / "newer.xhtml").read_bytes())
+
+    if compare_mode == CompareMode.blocks:
+        return _compare_blocks(
+            older_provenance, older_bytes, newer_provenance, newer_bytes
+        )
+
+    database.mkdir(parents=True, exist_ok=True)
+    older_chunks = _visible_chunks(older_bytes)
+    newer_chunks = _visible_chunks(newer_bytes)
 
     for label, chunks in (("older", older_chunks), ("newer", newer_chunks)):
         if not chunks:

@@ -10,7 +10,12 @@ import typer
 
 from ._http import CacheMode
 from .download import InvalidDocumentUrl, download_document
-from .filing_delta import DeltaStoreError, UnsupportedDocumentError, compare_filings
+from .filing_delta import (
+    CompareMode,
+    DeltaStoreError,
+    compare_filings,
+    resolve_year_urls,
+)
 from .filings import (
     FilingRole,
     MalformedPageError,
@@ -18,6 +23,7 @@ from .filings import (
     fetch_filings,
     filter_filings,
 )
+from .xbrl import XbrlError, extract_facts, extract_facts_from_url
 
 app = typer.Typer(
     help="Query and download official CNMV filings.", no_args_is_help=True
@@ -120,32 +126,77 @@ def filing_download(
     typer.echo(json.dumps(provenance, ensure_ascii=False, separators=(",", ":")))
 
 
+def _fail(message: str) -> None:
+    typer.echo(f"Error: {message}", err=True)
+    raise typer.Exit(1)
+
+
+@filing_app.command("xbrl")
+def filing_xbrl(
+    url: str | None = typer.Option(None, "--url", help="Explicit HTTPS CNMV XHTML or ZIP URL."),
+    file: Path | None = typer.Option(None, "--file", help="Local XHTML, HTML, or ESEF ZIP path."),
+    concept: str | None = typer.Option(None, "--concept", help="Filter facts whose concept contains this substring."),
+    numeric_only: bool = typer.Option(False, "--numeric-only", help="Emit only ix:nonFraction numeric facts."),
+    blocks_only: bool = typer.Option(False, "--blocks-only", help="Emit only ix:nonNumeric narrative blocks."),
+    cache: CacheOption = CacheMode.auto,
+    cache_dir: CacheDirOption = None,
+) -> None:
+    """Extract Inline XBRL (ESEF) facts as JSON Lines."""
+    if (url is None) == (file is None):
+        _fail("specify exactly one of --url or --file")
+    if numeric_only and blocks_only:
+        _fail("--numeric-only and --blocks-only are mutually exclusive")
+    kind = "numeric" if numeric_only else "block" if blocks_only else None
+    try:
+        facts = (
+            extract_facts_from_url(url, concept=concept, kind=kind, cache_mode=cache, cache_dir=cache_dir)
+            if url is not None
+            else extract_facts(file, concept=concept, kind=kind)  # type: ignore[arg-type]
+        )
+    except (InvalidDocumentUrl, UpstreamError, XbrlError, OSError) as exc:
+        _fail(str(exc))
+    for fact in facts:
+        typer.echo(json.dumps(fact, ensure_ascii=False, separators=(",", ":")))
+
+
 @filing_app.command("compare")
 def filing_compare(
-    older_url: str = typer.Option(..., "--older-url", help="Older CNMV XHTML URL."),
-    newer_url: str = typer.Option(..., "--newer-url", help="Newer CNMV XHTML URL."),
+    older_url: str | None = typer.Option(None, "--older-url", help="Older CNMV XHTML or ZIP URL."),
+    newer_url: str | None = typer.Option(None, "--newer-url", help="Newer CNMV XHTML or ZIP URL."),
+    older_file: Path | None = typer.Option(None, "--older-file", help="Older local XHTML, HTML, or ESEF ZIP file."),
+    newer_file: Path | None = typer.Option(None, "--newer-file", help="Newer local XHTML, HTML, or ESEF ZIP file."),
+    nif: str | None = typer.Option(None, "--nif", help="Issuer NIF shortcut (use with --years)."),
+    years: tuple[int, int] | None = typer.Option(None, "--years", help="Older and newer filing years (use with --nif)."),
+    mode: CompareMode = typer.Option(CompareMode.text, "--mode", help="Comparison mode: text or blocks."),
     database: Path = typer.Option(
         Path(".cnmv-filing-delta"),
         "--database",
-        help="Persistent local SQLite database directory.",
+        help="Persistent local SQLite database directory (text mode).",
     ),
     cache: CacheOption = CacheMode.auto,
     cache_dir: CacheDirOption = None,
 ) -> None:
-    """Compare visible text in two explicitly selected XHTML filings."""
+    """Compare two CNMV XHTML/HTML or ESEF ZIP filings."""
+    has_urls = older_url is not None or newer_url is not None
+    has_files = older_file is not None or newer_file is not None
+    has_nif_years = nif is not None or years is not None
+    if sum((has_urls, has_files, has_nif_years)) != 1:
+        _fail("specify exactly one input pair: --older-url/--newer-url, --older-file/--newer-file, or --nif/--years")
+    if has_urls and (older_url is None or newer_url is None):
+        _fail("--older-url and --newer-url must be provided together")
+    if has_files and (older_file is None or newer_file is None):
+        _fail("--older-file and --newer-file must be provided together")
+    if has_nif_years and (nif is None or years is None):
+        _fail("--nif and --years must be provided together")
     try:
+        if has_nif_years:
+            assert nif is not None and years is not None
+            older_url, newer_url = resolve_year_urls(nif, years[0], years[1])
         result = compare_filings(
-            older_url, newer_url, database, cache_mode=cache, cache_dir=cache_dir
+            older_url, newer_url, database,
+            older_file=older_file, newer_file=newer_file,
+            mode=mode, cache_mode=cache, cache_dir=cache_dir,
         )
-    except (
-        InvalidDocumentUrl,
-        UnsupportedDocumentError,
-        DeltaStoreError,
-        UpstreamError,
-        sqlite3.Error,
-        OSError,
-    ) as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(1) from exc
-
+    except (ValueError, DeltaStoreError, UpstreamError, sqlite3.Error, OSError) as exc:
+        _fail(str(exc))
     typer.echo(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

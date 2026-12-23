@@ -13,14 +13,14 @@ metadata:
 
 # CNMV CLI Skill
 
-Use this repository's `cnmv` command to discover official annual filings, download an explicitly selected CNMV document, and compare two XHTML filings. It returns machine-readable source data and visible-text deltas; it does not extract financial metrics or decide materiality.
+Use this repository's `cnmv` command to discover official annual filings, download an explicitly selected CNMV document, extract Inline XBRL (ESEF) facts, and compare two XHTML/HTML or ESEF ZIP filings. It returns machine-readable source data, iXBRL facts, and text or narrative-block deltas; it does not decide materiality.
 
 ## When to Use
 
 - A task needs official CNMV annual-filing metadata, source URLs, or document provenance.
-- A task needs a reproducible visible-text delta between two chosen CNMV XHTML filings.
-- A task needs to verify or extend this repository's CLI behavior.
-- Do not use it for ZIP/XBRL comparison, filings outside CNMV, or a claim that a text delta is a financial-materiality analysis.
+- A task needs deterministic Inline XBRL numeric facts or narrative blocks from an ESEF XHTML/HTML filing or ZIP package.
+- A task needs a reproducible visible-text or iXBRL narrative-block delta between two CNMV filings (by URL, local file, or `--nif --years`).
+- Do not use it for filings outside CNMV or a claim that a delta is a financial-materiality analysis.
 
 ## Prerequisites
 
@@ -33,7 +33,9 @@ Use this repository's `cnmv` command to discover official annual filings, downlo
 ```text
 terminal(command="uv run cnmv filing list --nif A08001851 --latest 2 --role consolidated_xhtml", timeout=120)
 terminal(command="uv run cnmv filing download --url 'https://www.cnmv.es/…' --output downloads/filing.xhtml --cache auto", timeout=360)
+terminal(command="uv run cnmv filing xbrl --url 'https://www.cnmv.es/…' --numeric-only --cache auto", timeout=360)
 terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/…' --newer-url 'https://www.cnmv.es/…' --database .cnmv-filing-delta", timeout=900)
+terminal(command="uv run cnmv filing compare --nif A08001851 --years 2024 2025 --mode blocks --cache auto", timeout=900)
 ```
 
 ## Procedure
@@ -47,7 +49,7 @@ terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/�
 2. Select source documents deliberately.
    - For a consolidated annual-report delta, choose one `documents` entry whose `role` is `consolidated_xhtml` from each of two filings.
    - Interpret CNMV `period_end` values as `DD/MM/YYYY` dates; do not sort their raw strings lexicographically. Order `--older-url` and `--newer-url` chronologically, not by website listing order.
-   - Use `individual_xhtml` only when the task explicitly concerns issuer-only accounts. Never pass `consolidated_zip` to `compare`; it supports only `application/xhtml+xml` or `text/html` documents.
+   - Use `individual_xhtml` only when the task explicitly concerns issuer-only accounts. Both `consolidated_xhtml` and `consolidated_zip` (ESEF packages with `.xhtml` or `.html` reports) are supported by `filing xbrl` and `filing compare`.
    - If either selected period has no document with the requested role, stop and report that no comparable official XHTML pair is available. Before comparison, retain each selected filing's `registration_number`, `period_end`, and document role alongside its URL.
 
 3. Download when a stable local copy or independently verifiable provenance is needed.
@@ -56,15 +58,20 @@ terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/�
    - Use a new task-specific output path. If the requested output already exists, do not replace it unless the task explicitly authorizes overwrite.
    - Parse its one JSON object and retain `final_url`, `sha256`, `byte_count`, `content_type`, and `output_path` with any downstream result.
 
-4. Compare two selected XHTML filings.
-   - Run `terminal(command="uv run cnmv filing compare --older-url '<OLDER_XHTML_URL>' --newer-url '<NEWER_XHTML_URL>' --database .cnmv-filing-delta", timeout=900)`.
-   - Use a task-specific `--database` directory for isolated runs. Reuse one directory only for repeated analysis of the same source documents; SQLite `delta.sqlite3` rows are content-SHA-256-scoped and integrity-checked, so a changed document is not silently reused.
-   - Parse stdout as one JSON object. It contains `older`, `newer`, `change_count`, and `changes`.
+4. Extract Inline XBRL facts when structured figures or tagged narrative blocks are needed.
+   - Run `terminal(command="uv run cnmv filing xbrl --url '<CNMV URL>' --numeric-only", timeout=360)` or pass `--file <local-path>` (accepts `.xhtml`, `.html`, or `.zip`).
+   - Filter with `--concept <substring>` and `--numeric-only` or `--blocks-only`. Output is JSON Lines with `kind` (`numeric` | `block`), `concept`, `context_id`, `period`, `dimensions`, and `document_sha256`.
 
-5. Interpret and verify results before reporting them.
-   - `change_count` counts newer visible-text chunks that are not verbatim chunks in the older filing. `changes` returns at most 100 examples, each with `new_text`, `closest_old_text`, and a cosine `distance` for nearby prior context.
+5. Compare two selected filings.
+   - Run `terminal(command="uv run cnmv filing compare --older-url '<OLDER_URL>' --newer-url '<NEWER_URL>' --database .cnmv-filing-delta", timeout=900)`, or use `--older-file`/`--newer-file` for local files, or `--nif <NIF> --years <OLDER> <NEWER>` (`OLDER < NEWER`) to auto-resolve consolidated filings.
+   - Pass `--mode text` (default, SQLite-persisted visible-text chunks) or `--mode blocks` (aligns `ix:nonNumeric` blocks by namespace-resolved `(concept, dimensions)` with `YYYY-MM-DD` taxonomy-date normalization, joining duplicate keys in document order, and reports `concept`, `dimensions`, `new_text`, `older_text`, `distance`).
+   - Parse stdout as one JSON object containing `older`, `newer`, `change_count`, and `changes` (plus `"mode":"blocks"` in blocks mode).
+
+6. Interpret and verify results before reporting them.
+   - In `--mode text`, `change_count` counts newer visible-text chunks not present verbatim in the older filing, and `changes` returns at most 100 entries with `new_text`, `closest_old_text`, and cosine `distance`.
+   - In `--mode blocks`, `change_count` counts changed or added `(concept, dimensions)` narrative groups, and `changes` returns at most 100 entries with `concept`, `dimensions`, `new_text`, `older_text` (`null` if added), and cosine `distance`.
    - Do not infer that a distance proves equality, financial importance, a numerical calculation, or an accounting restatement. Review the cited source text for any material conclusion.
-   - Confirm both `older` and `newer` include non-empty `url`, a 64-character `sha256`, and positive `byte_count` values. Confirm `change_count >= len(changes)` and `len(changes) <= 100`.
+   - Confirm both `older` and `newer` include a non-empty `url` (URL or `--nif --years` inputs) or `path` (`--older-file`/`--newer-file` inputs), a 64-character `sha256`, and positive `byte_count` values. Confirm `change_count >= len(changes)` and `len(changes) <= 100`.
    - Report the selected filing periods, registration numbers, document role, and the two SHA-256 values with any external comparison result.
 
 ## Error Handling
