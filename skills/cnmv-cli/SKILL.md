@@ -34,6 +34,8 @@ Use this repository's `cnmv` command to discover official annual filings, downlo
 terminal(command="uv run cnmv filing list --nif A08001851 --latest 2 --role consolidated_xhtml", timeout=120)
 terminal(command="uv run cnmv filing download --url 'https://www.cnmv.es/…' --output downloads/filing.xhtml --cache auto", timeout=360)
 terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/…' --newer-url 'https://www.cnmv.es/…' --database .cnmv-filing-delta", timeout=900)
+terminal(command="uv run cnmv prospectus list --nif A08001851 --kind all", timeout=120)
+terminal(command="uv run cnmv prospectus list --nif A08001851 --kind admission --latest 2", timeout=120)
 ```
 
 ## Procedure
@@ -66,6 +68,11 @@ terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/�
    - Do not infer that a distance proves equality, financial importance, a numerical calculation, or an accounting restatement. Review the cited source text for any material conclusion.
    - Confirm both `older` and `newer` include non-empty `url`, a 64-character `sha256`, and positive `byte_count` values. Confirm `change_count >= len(changes)` and `len(changes) <= 100`.
    - Report the selected filing periods, registration numbers, document role, and the two SHA-256 values with any external comparison result.
+
+6. Discover capital markets prospectuses (excluding OPAs) with `terminal(command="uv run cnmv prospectus list --nif <NIF> --kind all", timeout=120)`.
+   - `--kind` accepts `admission`, `issuance`, `book-entry`, or `all` (default); `--latest N` returns the N most recent matching records.
+   - Treat stdout as JSON Lines. Valid empty CNMV responses produce zero lines (exit 0). All emitted document and detail URLs are validated HTTPS `cnmv.es` URLs; pass downloadable `documents[*].url` values to `cnmv filing download` when a local PDF copy is needed.
+   - Pagination follows CNMV GET `?page=` links up to 10 pages per kind.
 
 ## Error Handling
 

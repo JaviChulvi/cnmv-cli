@@ -18,12 +18,18 @@ from .filings import (
     fetch_filings,
     filter_filings,
 )
+from .prospectuses import ProspectusKind, fetch_prospectuses
 
 app = typer.Typer(
     help="Query and download official CNMV filings.", no_args_is_help=True
 )
 filing_app = typer.Typer(help="Work with annual filings.", no_args_is_help=True)
+prospectus_app = typer.Typer(
+    help="List capital markets prospectuses and book-entry registrations.",
+    no_args_is_help=True,
+)
 app.add_typer(filing_app, name="filing")
+app.add_typer(prospectus_app, name="prospectus")
 
 CacheOption = Annotated[
     CacheMode,
@@ -149,3 +155,29 @@ def filing_compare(
         raise typer.Exit(1) from exc
 
     typer.echo(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+
+
+@prospectus_app.command("list")
+def prospectus_list(
+    nif: str = typer.Option(..., "--nif", help="Issuer tax identification number."),
+    kind: ProspectusKind = typer.Option(
+        ProspectusKind.all,
+        "--kind",
+        help="Prospectus kind: admission, issuance, book-entry, or all.",
+    ),
+    latest: int | None = typer.Option(
+        None,
+        "--latest",
+        min=1,
+        help="Return only the N most recent matching records.",
+    ),
+) -> None:
+    """List capital markets prospectuses (excluding OPAs) as JSON Lines."""
+    try:
+        records = fetch_prospectuses(nif, kind=kind, latest=latest)
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    for record in records:
+        typer.echo(json.dumps(record, ensure_ascii=False, separators=(",", ":")))

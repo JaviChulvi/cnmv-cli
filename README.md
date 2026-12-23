@@ -27,6 +27,22 @@ classified as `individual_xhtml`, `consolidated_xhtml`, or `consolidated_zip`.
 Optional filters: `--year <YYYY>`, `--since <YYYY-MM-DD>`, `--latest <N>`,
 `--role <role>`, and `--only-qualified`.
 
+## List capital markets prospectuses
+
+```console
+uv run cnmv prospectus list --nif A08001851 --kind all
+uv run cnmv prospectus list --nif A08001851 --kind admission --latest 2
+```
+
+Lists official CNMV admission prospectuses (`admission`), issuance/OPV
+prospectuses (`issuance`), and book-entry registrations (`book-entry`) as JSON
+Lines, excluding OPAs. Each record includes `kind`, `registration_date`, `registration_number`, and a
+`documents` array. Detail and document URLs (`detail_url`, `prospectus_url`,
+`summary_url`, `document_url`) are included when available, alongside
+kind-specific fields (`title`, `nominal_amount`, `isin`, `markets`, or
+`registrar`, `observations`). GET pagination is followed automatically up to 10
+pages per kind.
+
 ## Download a document
 
 Pass an explicit HTTPS URL found in the list output:
