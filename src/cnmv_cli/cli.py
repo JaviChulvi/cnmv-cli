@@ -18,11 +18,14 @@ from .filings import (
     fetch_filings,
     filter_filings,
 )
+from .interim import fetch_interim_filings
 
 app = typer.Typer(
     help="Query and download official CNMV filings.", no_args_is_help=True
 )
-filing_app = typer.Typer(help="Work with annual filings.", no_args_is_help=True)
+filing_app = typer.Typer(
+    help="Work with annual and interim filings.", no_args_is_help=True
+)
 app.add_typer(filing_app, name="filing")
 
 CacheOption = Annotated[
@@ -98,6 +101,38 @@ def filing_list(
         latest=latest,
     )
     for filing in filtered:
+        typer.echo(json.dumps(filing, ensure_ascii=False, separators=(",", ":")))
+
+
+@filing_app.command("interim")
+def filing_interim(
+    nif: str = typer.Option(..., "--nif", help="Issuer tax identification number."),
+    since: str | None = typer.Option(
+        None, "--since", help="Include only filings with publication_date >= YYYY-MM-DD."
+    ),
+    latest: int | None = typer.Option(
+        None,
+        "--latest",
+        min=1,
+        help="Return only the N most recent matching filings.",
+    ),
+    include_docs: bool = typer.Option(
+        False,
+        "--include-docs/--no-include-docs",
+        help="Fetch detail pages to include period metadata and document URLs.",
+    ),
+) -> None:
+    """List interim financial reports (IFI) as JSON Lines."""
+    since_date = _parse_iso_date(since)
+    try:
+        filings = fetch_interim_filings(
+            nif, include_docs=include_docs, latest=latest, since=since_date
+        )
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    for filing in filings:
         typer.echo(json.dumps(filing, ensure_ascii=False, separators=(",", ":")))
 
 
