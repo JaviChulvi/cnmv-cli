@@ -31,12 +31,22 @@ Use this repository's `cnmv` command to discover official annual filings, downlo
 ## Quick Reference
 
 ```text
+terminal(command="uv run cnmv issuer info --nif A08001851", timeout=120)
+terminal(command="uv run cnmv issuer list --sector construccion", timeout=120)
+terminal(command="uv run cnmv issuer distribution --by exchange", timeout=120)
+terminal(command="uv run cnmv issuer search 'Sabadell'", timeout=120)
+terminal(command="uv run cnmv issuer search 'Sabadell' --all-entities", timeout=120)
 terminal(command="uv run cnmv filing list --nif A08001851 --latest 2 --role consolidated_xhtml", timeout=120)
 terminal(command="uv run cnmv filing download --url 'https://www.cnmv.es/…' --output downloads/filing.xhtml --cache auto", timeout=360)
 terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/…' --newer-url 'https://www.cnmv.es/…' --database .cnmv-filing-delta", timeout=900)
 ```
 
 ## Procedure
+
+0. Discover issuers or resolve a NIF/LEI when needed.
+   - `uv run cnmv issuer search "<query>"` searches CNMV's Datos Generales issuer directory (`Busqueda.aspx?id=1`) accent/case-insensitively by name or NIF; add `--all-entities` to query across all CNMV registers (`BusquedaPorEntidad.aspx`).
+   - `uv run cnmv issuer list [--sector <code-or-name>]` lists registered CNMV issuers as JSON Lines; `uv run cnmv issuer distribution --by exchange|sector` returns official aggregate listed-issuer count tables from `DistribucionPorBolsas.aspx` / `DistribucionPorSectores.aspx`.
+   - `uv run cnmv issuer info --nif <NIF>` returns one JSON object (`nif` and `source_url`, plus `lei`, `short_name`, `sector`, and `share_capital` when available) from `datosgenerales.aspx`.
 
 1. Discover filings with `terminal(command="uv run cnmv filing list --nif <NIF>", timeout=120)`.
    - Treat stdout as JSON Lines: parse one JSON object per line, not one JSON array.

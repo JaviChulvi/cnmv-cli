@@ -18,12 +18,23 @@ from .filings import (
     fetch_filings,
     filter_filings,
 )
+from .issuers import (
+    DistributionBy,
+    fetch_issuer_distribution,
+    fetch_issuer_info,
+    fetch_issuers,
+    search_issuers,
+)
 
 app = typer.Typer(
     help="Query and download official CNMV filings.", no_args_is_help=True
 )
 filing_app = typer.Typer(help="Work with annual filings.", no_args_is_help=True)
+issuer_app = typer.Typer(
+    help="Inspect and discover CNMV issuers.", no_args_is_help=True
+)
 app.add_typer(filing_app, name="filing")
+app.add_typer(issuer_app, name="issuer")
 
 CacheOption = Annotated[
     CacheMode,
@@ -149,3 +160,67 @@ def filing_compare(
         raise typer.Exit(1) from exc
 
     typer.echo(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+
+
+def _emit_json(value: object) -> None:
+    typer.echo(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+@issuer_app.command("info")
+def issuer_info(
+    nif: str = typer.Option(..., "--nif", help="Issuer tax identification number."),
+) -> None:
+    """Show official CNMV general profile and LEI for one issuer."""
+    try:
+        _emit_json(fetch_issuer_info(nif))
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@issuer_app.command("list")
+def issuer_list(
+    sector: str | None = typer.Option(
+        None, "--sector", help="Filter by CNMV sector code or name."
+    ),
+) -> None:
+    """List registered CNMV issuers as JSON Lines."""
+    try:
+        for issuer in fetch_issuers(sector=sector):
+            _emit_json(issuer)
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@issuer_app.command("distribution")
+def issuer_distribution(
+    by: DistributionBy = typer.Option(
+        DistributionBy.exchange,
+        "--by",
+        help="Aggregate distribution table: exchange or sector.",
+    ),
+) -> None:
+    """Show official CNMV listed-issuer count distribution by exchange or sector."""
+    try:
+        for row in fetch_issuer_distribution(by=by):
+            _emit_json(row)
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+@issuer_app.command("search")
+def issuer_search(
+    query: str = typer.Argument(..., help="Issuer name or NIF search text."),
+    all_entities: bool = typer.Option(
+        False, "--all-entities", help="Search across all CNMV registers."
+    ),
+) -> None:
+    """Search CNMV issuers (or all CNMV entities with --all-entities) as JSON Lines."""
+    try:
+        for item in search_issuers(query, all_entities=all_entities):
+            _emit_json(item)
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc

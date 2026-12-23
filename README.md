@@ -12,6 +12,31 @@ uv sync
 uv run cnmv --help
 ```
 
+## Inspect and discover issuers
+
+```console
+uv run cnmv issuer info --nif A08001851
+uv run cnmv issuer list
+uv run cnmv issuer list --sector construccion
+uv run cnmv issuer distribution --by exchange
+uv run cnmv issuer search "Sabadell"
+uv run cnmv issuer search "Sabadell" --all-entities
+```
+
+- `issuer info --nif <NIF>` prints one compact JSON object from CNMV's general
+  issuer profile (`datosgenerales.aspx`) with `nif` and `source_url`, plus
+  `lei`, `short_name`, `sector`, and `share_capital` when available on CNMV
+  (trying both compact and hyphenated `A`-prefixed NIF forms).
+- `issuer list [--sector <sector>]` emits JSON Lines of registered CNMV issuers
+  (`nif`, `name`, `detail_url`, and `sector` when filtered) from CNMV's Datos
+  Generales directory (`Busqueda.aspx?id=1`).
+- `issuer distribution --by exchange|sector` emits JSON Lines of official CNMV
+  aggregate listed-issuer counts from `DistribucionPorBolsas.aspx` or
+  `DistribucionPorSectores.aspx`.
+- `issuer search <query> [--all-entities]` emits JSON Lines matching accent- and
+  case-insensitively on issuer name or NIF (or searches all CNMV registers via
+  `BusquedaPorEntidad.aspx` when `--all-entities` is passed).
+
 ## List annual filings
 
 ```console
