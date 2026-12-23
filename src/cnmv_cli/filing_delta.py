@@ -1,25 +1,31 @@
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
 import math
+import operator
 import re
+import sqlite3
+import struct
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
+from itertools import zip_longest
 from pathlib import Path
-from typing import TypeVar
 
-import chromadb
+import httpx
 from lxml import etree, html
 
+from ._http import CacheMode
 from .download import download_document
 
 _DIMENSIONS = 128
 _MAX_CHUNK_CHARS = 600
-_CHROMA_BATCH_SIZE = 1_000
 _MAX_REPORTED_CHANGES = 100
+_DB_FILENAME = "delta.sqlite3"
+_VEC_STRUCT = struct.Struct(f"<{_DIMENSIONS}d")
 _HTML_TYPES = {"application/xhtml+xml", "text/html"}
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
-_Item = TypeVar("_Item")
 _BLOCK_NAMES = {
     "article",
     "div",
@@ -36,19 +42,32 @@ _BLOCK_NAMES = {
     "td",
     "th",
 }
+_dot = getattr(math, "sumprod", lambda a, b: sum(map(operator.mul, a, b)))
 
 
 class UnsupportedDocumentError(ValueError):
     """A downloaded document is not usable HTML/XHTML."""
 
 
+class DeltaStoreError(RuntimeError):
+    """Persisted SQLite filing data failed integrity verification."""
+
+
+@functools.lru_cache(maxsize=65_536)
+def _token_slot(token: str) -> tuple[int, float]:
+    digest = hashlib.sha256(token.encode()).digest()
+    return (
+        int.from_bytes(digest[:4], "big") % _DIMENSIONS,
+        1.0 if digest[4] & 1 else -1.0,
+    )
+
+
 def _embedding(text: str) -> list[float]:
     vector = [0.0] * _DIMENSIONS
     for token in _TOKEN_RE.findall(text.casefold()):
-        digest = hashlib.sha256(token.encode()).digest()
-        index = int.from_bytes(digest[:4], "big") % _DIMENSIONS
-        vector[index] += 1.0 if digest[4] & 1 else -1.0
-    length = math.sqrt(sum(value * value for value in vector))
+        index, sign = _token_slot(token)
+        vector[index] += sign
+    length = math.sqrt(_dot(vector, vector))
     return [value / length for value in vector] if length else vector
 
 
@@ -64,22 +83,11 @@ def _split_chunk(text: str) -> list[str]:
     return pieces
 
 
-def _batches(values: Sequence[_Item], size: int) -> Iterator[Sequence[_Item]]:
-    for start in range(0, len(values), size):
-        yield values[start : start + size]
-
-
-def _chroma_batch_size(client: chromadb.PersistentClient) -> int:
-    return min(_CHROMA_BATCH_SIZE, client.get_max_batch_size())
-
-
 def _local_name(element: etree._Element) -> str:
     return element.tag.rsplit("}", 1)[-1].rsplit(":", 1)[-1].casefold()
 
 
 def _is_hidden_element(element: etree._Element) -> bool:
-    if not isinstance(element.tag, str):
-        return False
     local_name = _local_name(element)
     if local_name in {"script", "style"}:
         return True
@@ -87,7 +95,8 @@ def _is_hidden_element(element: etree._Element) -> bool:
         return False
     tag = element.tag
     return (
-        tag.startswith("{http://www.xbrl.org/") and tag.endswith("/inlineXBRL}" + local_name)
+        tag.startswith("{http://www.xbrl.org/")
+        and tag.endswith("/inlineXBRL}" + local_name)
     ) or tag.startswith("ix:")
 
 
@@ -99,7 +108,9 @@ def _visible_chunks(content: bytes) -> list[str]:
         )
     except etree.XMLSyntaxError:
         try:
-            document = html.document_fromstring(content)
+            document = html.document_fromstring(
+                content, parser=html.HTMLParser(no_network=True, huge_tree=True)
+            )
         except (etree.ParserError, ValueError) as exc:
             raise UnsupportedDocumentError("document is not valid HTML/XHTML") from exc
 
@@ -143,47 +154,133 @@ def _document_details(provenance: dict[str, object]) -> dict[str, object]:
     }
 
 
-def _store_document(
-    client: chromadb.PersistentClient,
-    provenance: dict[str, object],
-    chunks: list[str],
-):
-    document_hash = str(provenance["sha256"])
-    metadata = {
-        "document_sha256": document_hash,
-        "document_url": str(provenance["final_url"]),
-        "hnsw:space": "cosine",
-    }
-    collection = client.get_or_create_collection(
-        name=f"filing-{document_hash}", metadata=metadata
+def _open_db(database: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        database / _DB_FILENAME, timeout=30.0, isolation_level=None
     )
-    if collection.metadata.get("document_sha256") != document_hash:
-        raise RuntimeError("stored collection does not match the downloaded document")
-    if chunks:
-        ids = [f"{document_hash}:{index}" for index in range(len(chunks))]
-        batch_size = _chroma_batch_size(client)
-        for id_batch, chunk_batch in zip(
-            _batches(ids, batch_size),
-            _batches(chunks, batch_size),
-            strict=True,
-        ):
-            collection.upsert(
-                ids=list(id_batch),
-                documents=list(chunk_batch),
-                embeddings=[_embedding(chunk) for chunk in chunk_batch],
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS documents (
+            document_sha256 TEXT PRIMARY KEY,
+            document_url TEXT NOT NULL,
+            byte_count INTEGER NOT NULL,
+            chunk_count INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chunks (
+            document_sha256 TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            PRIMARY KEY (document_sha256, chunk_index)
+        )
+        """
+    )
+    return conn
+
+
+def _store_document(
+    conn: sqlite3.Connection,
+    provenance: dict[str, object],
+    chunks: Sequence[str],
+    embeddings: dict[str, tuple[float, ...]],
+) -> None:
+    document_hash = str(provenance["sha256"])
+    byte_count = int(provenance["byte_count"])  # type: ignore[arg-type]
+    packed = {text: _VEC_STRUCT.pack(*vec) for text, vec in embeddings.items()}
+    expected_rows = [
+        (index, text, packed[text]) for index, text in enumerate(chunks)
+    ]
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT byte_count, chunk_count FROM documents WHERE document_sha256 = ?",
+            (document_hash,),
+        ).fetchone()
+        if row is not None:
+            stored_bytes, stored_chunks = row
+            if stored_bytes != byte_count or stored_chunks != len(chunks):
+                raise DeltaStoreError(
+                    "stored document does not match the downloaded document"
+                )
+            cursor = conn.execute(
+                "SELECT chunk_index, text, embedding FROM chunks "
+                "WHERE document_sha256 = ? ORDER BY chunk_index",
+                (document_hash,),
             )
-    return collection
+            if any(
+                stored != expected
+                for stored, expected in zip_longest(cursor, expected_rows)
+            ):
+                raise DeltaStoreError(
+                    "stored document does not match the downloaded document"
+                )
+            conn.execute("COMMIT")
+            return
+
+        conn.execute(
+            "INSERT INTO documents (document_sha256, document_url, byte_count, chunk_count) "
+            "VALUES (?, ?, ?, ?)",
+            (document_hash, str(provenance["final_url"]), byte_count, len(chunks)),
+        )
+        conn.executemany(
+            "INSERT INTO chunks (document_sha256, chunk_index, text, embedding) "
+            "VALUES (?, ?, ?, ?)",
+            ((document_hash, index, text, blob) for index, text, blob in expected_rows),
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _closest_chunk(
+    query_vec: tuple[float, ...],
+    older_vectors: Sequence[tuple[str, tuple[float, ...]]],
+) -> tuple[str, float]:
+    best_text = older_vectors[0][0]
+    best_dot = -2.0
+    for text, vec in older_vectors:
+        score = _dot(query_vec, vec)
+        if score > best_dot:
+            best_dot = score
+            best_text = text
+    return best_text, round(max(0.0, 1.0 - best_dot), 6)
 
 
 def compare_filings(
-    older_url: str, newer_url: str, database: Path
+    older_url: str,
+    newer_url: str,
+    database: Path,
+    *,
+    cache_mode: CacheMode | str = CacheMode.off,
+    cache_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> dict[str, object]:
-    """Download, persist, and compare two explicitly selected HTML filings."""
+    """Download, persist in SQLite, and compare two explicitly selected HTML filings."""
     database.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
-        older_provenance = download_document(older_url, directory / "older.xhtml")
-        newer_provenance = download_document(newer_url, directory / "newer.xhtml")
+        older_provenance = download_document(
+            older_url,
+            directory / "older.xhtml",
+            cache_mode=cache_mode,
+            cache_dir=cache_dir,
+            transport=transport,
+        )
+        newer_provenance = download_document(
+            newer_url,
+            directory / "newer.xhtml",
+            cache_mode=cache_mode,
+            cache_dir=cache_dir,
+            transport=transport,
+        )
         for provenance in (older_provenance, newer_provenance):
             media_type = str(provenance.get("content_type") or "").split(";", 1)[0]
             if media_type.casefold() not in _HTML_TYPES:
@@ -199,33 +296,37 @@ def compare_filings(
                 f"{label} HTML/XHTML document has no visible text"
             )
 
-    client = chromadb.PersistentClient(path=str(database))
-    older_collection = _store_document(client, older_provenance, older_chunks)
-    _store_document(client, newer_provenance, newer_chunks)
+    older_embeddings = {
+        text: tuple(_embedding(text)) for text in dict.fromkeys(older_chunks)
+    }
+    newer_embeddings = {
+        text: older_embeddings.get(text) or tuple(_embedding(text))
+        for text in dict.fromkeys(newer_chunks)
+    }
 
+    with contextlib.closing(_open_db(database)) as conn:
+        _store_document(conn, older_provenance, older_chunks, older_embeddings)
+        _store_document(conn, newer_provenance, newer_chunks, newer_embeddings)
+
+    older_vectors = list(older_embeddings.items())
+    nearest_cache: dict[str, tuple[str, float]] = {}
     changes: list[dict[str, object]] = []
     change_count = 0
-    older_chunk_set = set(older_chunks)
-    for chunk_batch in _batches(newer_chunks, _chroma_batch_size(client)):
-        nearest = older_collection.query(
-            query_embeddings=[_embedding(chunk) for chunk in chunk_batch], n_results=1
-        )
-        for chunk, distances, documents in zip(
-            chunk_batch,
-            nearest["distances"],
-            nearest["documents"],
-            strict=True,
-        ):
-            if chunk not in older_chunk_set:
-                change_count += 1
-                if len(changes) < _MAX_REPORTED_CHANGES:
-                    changes.append(
-                        {
-                            "new_text": chunk,
-                            "closest_old_text": documents[0],
-                            "distance": round(float(distances[0]), 6),
-                        }
-                    )
+    for chunk in newer_chunks:
+        if chunk not in older_embeddings:
+            change_count += 1
+            if len(changes) < _MAX_REPORTED_CHANGES:
+                match = nearest_cache.get(chunk)
+                if match is None:
+                    match = _closest_chunk(newer_embeddings[chunk], older_vectors)
+                    nearest_cache[chunk] = match
+                changes.append(
+                    {
+                        "new_text": chunk,
+                        "closest_old_text": match[0],
+                        "distance": match[1],
+                    }
+                )
 
     return {
         "older": _document_details(older_provenance),

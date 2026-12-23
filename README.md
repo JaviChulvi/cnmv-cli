@@ -16,12 +16,16 @@ uv run cnmv --help
 
 ```console
 uv run cnmv filing list --nif A08001851
+uv run cnmv filing list --nif A08001851 --latest 2 --role consolidated_xhtml
 ```
 
 The default and only output format is JSON Lines: one filing object per line.
 Each object includes its registration number, period end, publication date,
-auditor, available audit details, and available source document URLs classified
-as `individual_xhtml`, `consolidated_xhtml`, or `consolidated_zip`.
+auditor, available audit details, derived `audit_flags` (`has_salvedades`,
+`has_emphasis`, `auditor_changed`), and available source document URLs
+classified as `individual_xhtml`, `consolidated_xhtml`, or `consolidated_zip`.
+Optional filters: `--year <YYYY>`, `--since <YYYY-MM-DD>`, `--latest <N>`,
+`--role <role>`, and `--only-qualified`.
 
 ## Download a document
 
@@ -39,6 +43,13 @@ It prints one JSON provenance object containing the final URL, SHA-256 digest,
 byte count, content type, and output path. Only HTTPS URLs on `cnmv.es` or its
 subdomains are accepted, including at every redirect.
 
+Both `filing download` and `filing compare` support a content-addressed SHA-256
+local cache via `--cache auto|only|refresh|off` (default `auto`) and
+`--cache-dir` (default `CNMV_CACHE_DIR` or `~/.cache/cnmv-cli`). Cached bytes
+and URL metadata are verified against their recorded SHA-256 digest, byte
+count, and `cnmv.es` HTTPS origin on every read so corrupted or mismatched
+entries are never served.
+
 ## Compare two XHTML filings
 
 Pass two explicit CNMV URLs and, optionally, a local database directory:
@@ -52,9 +63,10 @@ uv run cnmv filing compare \
 
 The database defaults to `.cnmv-filing-delta`. Both documents are downloaded
 with the same HTTPS-origin, redirect, and size checks as `filing download`.
-Only HTML/XHTML responses are accepted. Visible block text is stored in
-persistent Chroma collections identified by each document's SHA-256 hash, so a
-collection from another document cannot be silently reused.
+Only HTML/XHTML responses are accepted. Visible block text and 128-dimensional
+embeddings are persisted in a local SQLite database (`delta.sqlite3`) keyed by
+each document's SHA-256 hash, so rows from another document cannot be silently
+reused.
 
 The command prints one compact JSON object with the final URL, SHA-256 hash,
 and byte count for both documents. Its `changes` list contains newer chunks that
@@ -82,9 +94,9 @@ time** (`Europe/Madrid`, automatically adjusting for daylight saving time). It
 also supports **Run workflow** in the repository's Actions tab.
 
 Nightly and manual runs include a separate **Live CNMV** job. It lists filings
-for `A08001851`, selects the latest two distinct periods with consolidated XHTML
-documents, downloads one and verifies its hash and size, then compares the pair
-using a temporary Chroma database. The job validates JSON output and provenance
+for `A08001851`, verifies `--latest 2 --role consolidated_xhtml` and `audit_flags`,
+downloads one filing through the SHA-256 cache (`--cache auto` and `--cache only`),
+then compares the pair using a temporary SQLite database. The job validates JSON output and provenance
 and logs the selected periods, registration numbers, URLs, hashes, and change
 count. It retries a reported upstream request failure once; persistent failures
 fail the job. A live failure can also indicate a CNMV outage or page change.

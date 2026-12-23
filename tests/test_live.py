@@ -266,7 +266,39 @@ def test_live_list_download_and_compare(tmp_path) -> None:
             "publication_date",
             "auditor",
             "documents",
+            "audit_flags",
         } <= filing.keys()
+        flags = filing["audit_flags"]
+        assert isinstance(flags["has_salvedades"], bool)
+        assert isinstance(flags["has_emphasis"], bool)
+        assert flags["auditor_changed"] is None or isinstance(
+            flags["auditor_changed"], bool
+        )
+
+    latest_two = [
+        json.loads(line)
+        for line in run_cli(
+            "filing",
+            "list",
+            "--nif",
+            "A08001851",
+            "--latest",
+            "2",
+            "--role",
+            "consolidated_xhtml",
+            deadline=deadline,
+            summary_path=summary_path,
+        ).splitlines()
+    ]
+    assert len(latest_two) == 2
+    assert (
+        datetime.strptime(latest_two[0]["period_end"], "%d/%m/%Y").replace(tzinfo=UTC)
+        >= datetime.strptime(latest_two[1]["period_end"], "%d/%m/%Y").replace(
+            tzinfo=UTC
+        )
+    )
+    for filing in latest_two:
+        assert any(doc["role"] == "consolidated_xhtml" for doc in filing["documents"])
 
     selected = []
     periods = set()
@@ -299,6 +331,7 @@ def test_live_list_download_and_compare(tmp_path) -> None:
     newer, older = selected
     print(json.dumps({"older": older, "newer": newer}), flush=True)
 
+    cache_dir = tmp_path / "cache"
     output = tmp_path / "downloads" / "newer.xhtml"
     downloaded = json.loads(
         run_cli(
@@ -308,6 +341,10 @@ def test_live_list_download_and_compare(tmp_path) -> None:
             newer["url"],
             "--output",
             str(output),
+            "--cache",
+            "auto",
+            "--cache-dir",
+            str(cache_dir),
             timeout=360,
             deadline=deadline,
             summary_path=summary_path,
@@ -322,7 +359,30 @@ def test_live_list_download_and_compare(tmp_path) -> None:
         "text/html",
     }
 
-    database = tmp_path / "chroma"
+    cached_output = tmp_path / "downloads" / "newer-cached.xhtml"
+    cached_download = json.loads(
+        run_cli(
+            "filing",
+            "download",
+            "--url",
+            newer["url"],
+            "--output",
+            str(cached_output),
+            "--cache",
+            "only",
+            "--cache-dir",
+            str(cache_dir),
+            timeout=60,
+            deadline=deadline,
+            summary_path=summary_path,
+        )
+    )
+    assert cached_download["sha256"] == downloaded["sha256"]
+    assert cached_download["byte_count"] == downloaded["byte_count"]
+    assert cached_download["final_url"] == downloaded["final_url"]
+    assert cached_output.read_bytes() == content
+
+    database = tmp_path / "delta-db"
     comparison = json.loads(
         run_cli(
             "filing",
@@ -333,6 +393,10 @@ def test_live_list_download_and_compare(tmp_path) -> None:
             newer["url"],
             "--database",
             str(database),
+            "--cache",
+            "auto",
+            "--cache-dir",
+            str(cache_dir),
             timeout=900,
             deadline=deadline,
             summary_path=summary_path,
@@ -356,7 +420,9 @@ def test_live_list_download_and_compare(tmp_path) -> None:
         assert change["new_text"]
         assert change["closest_old_text"]
         assert math.isfinite(change["distance"])
-    assert any(database.iterdir()), "Comparison did not persist its database"
+    assert (database / "delta.sqlite3").is_file(), (
+        "Comparison did not persist delta.sqlite3"
+    )
     write_summary(summary_path, "\nAll live validations passed.")
     print(
         json.dumps(
