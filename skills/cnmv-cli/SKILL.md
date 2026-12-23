@@ -34,6 +34,9 @@ Use this repository's `cnmv` command to discover official annual filings, downlo
 terminal(command="uv run cnmv filing list --nif A08001851 --latest 2 --role consolidated_xhtml", timeout=120)
 terminal(command="uv run cnmv filing download --url 'https://www.cnmv.es/…' --output downloads/filing.xhtml --cache auto", timeout=360)
 terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/…' --newer-url 'https://www.cnmv.es/…' --database .cnmv-filing-delta", timeout=900)
+terminal(command="uv run cnmv governance iagc --nif A08001851 --latest 3", timeout=120)
+terminal(command="uv run cnmv governance iarc --nif A08001851 --latest 3", timeout=120)
+terminal(command="uv run cnmv governance oirc --nif A08001851 --type agm --latest 3", timeout=120)
 ```
 
 ## Procedure
@@ -66,6 +69,12 @@ terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/�
    - Do not infer that a distance proves equality, financial importance, a numerical calculation, or an accounting restatement. Review the cited source text for any material conclusion.
    - Confirm both `older` and `newer` include non-empty `url`, a 64-character `sha256`, and positive `byte_count` values. Confirm `change_count >= len(changes)` and `len(changes) <= 100`.
    - Report the selected filing periods, registration numbers, document role, and the two SHA-256 values with any external comparison result.
+
+6. Query corporate governance, remuneration, and OIRC filings when needed.
+   - `governance iagc --nif <NIF> [--include-additional] [--latest N]` lists Annual Corporate Governance Reports (with optional `TipoInforme=1` additional rows), amendment metadata, `extension` (validated `https://*.cnmv.es` URL, plain text, or `null`), and required `document_url`.
+   - `governance iarc --nif <NIF> [--latest N]` lists Director Remuneration Reports (`TipoInforme=6`).
+   - `governance oirc --nif <NIF> --type <type> [--latest N]` queries OIRC categories (`gov-payments`, `home-state`, `share-rights`, `related-party`, `agm`, `loyalty-regime`, `loyalty-register`, `parity`). Recognized CNMV no-data responses exit `0` with no JSONL lines.
+   - Paginated queries follow up to 10 pages by default. Every returned record guarantees a validated `https://*.cnmv.es` `document_url` that can be passed directly to `filing download`.
 
 ## Error Handling
 

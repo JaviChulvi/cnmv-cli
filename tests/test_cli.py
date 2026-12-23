@@ -10,15 +10,17 @@ from cnmv_cli import cli
 from cnmv_cli._http import CacheMode
 from cnmv_cli.filing_delta import DeltaStoreError
 from cnmv_cli.filings import MalformedPageError, UpstreamError
+from cnmv_cli.governance import InvalidDocumentUrl, OircType
 
 runner = CliRunner()
 
 
-def test_help_lists_filing_commands() -> None:
+def test_help_lists_filing_and_governance_commands() -> None:
     result = runner.invoke(cli.app, ["--help"])
 
     assert result.exit_code == 0
     assert "filing" in result.stdout
+    assert "governance" in result.stdout
 
 
 def test_filing_list_emits_json_lines_by_default(monkeypatch) -> None:
@@ -289,3 +291,114 @@ def test_filing_compare_handles_store_and_sqlite_errors_cleanly(
     )
     assert result.exit_code == 1
     assert str(error) in result.stderr
+
+
+def test_governance_commands_emit_json_lines(monkeypatch) -> None:
+    sample_iagc = [
+        {
+            "issuer_name": "ACCIONA, S.A.",
+            "registration_number": "2026030463",
+            "registration_date": "26/02/2026",
+            "fiscal_year": "2025",
+            "modification_date": None,
+            "modified_sections": None,
+            "extension": None,
+            "document_url": "https://www.cnmv.es/webservices/verdocumento/ver?e=iagc",
+            "report_kind": "iagc",
+        }
+    ]
+    sample_iarc = [{**sample_iagc[0], "report_kind": "iarc"}]
+    sample_oirc = [
+        {
+            "oirc_type": "agm",
+            "registration_number": "41564",
+            "registration_date": "25/06/2026",
+            "title": "Acuerdos Junta",
+            "document_url": "https://www.cnmv.es/webservices/verdocumento/ver?t=1",
+        }
+    ]
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def fake_iagc(nif: str, *, include_additional: bool = False, latest=None):
+        calls.append(("iagc", (nif, include_additional, latest)))
+        return sample_iagc
+
+    def fake_iarc(nif: str, *, latest=None):
+        calls.append(("iarc", (nif, latest)))
+        return sample_iarc
+
+    def fake_oirc(nif: str, *, oirc_type: OircType, latest=None):
+        calls.append(("oirc", (nif, oirc_type, latest)))
+        return sample_oirc if oirc_type == OircType.agm else []
+
+    monkeypatch.setattr(cli, "fetch_iagc", fake_iagc)
+    monkeypatch.setattr(cli, "fetch_iarc", fake_iarc)
+    monkeypatch.setattr(cli, "fetch_oirc", fake_oirc)
+
+    r_iagc = runner.invoke(
+        cli.app,
+        ["governance", "iagc", "--nif", "A08001851", "--include-additional", "--latest", "3"],
+    )
+    assert r_iagc.exit_code == 0
+    assert [json.loads(line) for line in r_iagc.stdout.splitlines()] == sample_iagc
+
+    r_iarc = runner.invoke(
+        cli.app, ["governance", "iarc", "--nif", "A08001851", "--latest", "2"]
+    )
+    assert r_iarc.exit_code == 0
+    assert [json.loads(line) for line in r_iarc.stdout.splitlines()] == sample_iarc
+
+    r_oirc = runner.invoke(
+        cli.app,
+        ["governance", "oirc", "--nif", "A08001851", "--type", "agm", "--latest", "1"],
+    )
+    assert r_oirc.exit_code == 0
+    assert [json.loads(line) for line in r_oirc.stdout.splitlines()] == sample_oirc
+
+    r_empty = runner.invoke(
+        cli.app, ["governance", "oirc", "--nif", "A08001851", "--type", "parity"]
+    )
+    assert r_empty.exit_code == 0
+    assert r_empty.stdout == ""
+
+    assert calls == [
+        ("iagc", ("A08001851", True, 3)),
+        ("iarc", ("A08001851", 2)),
+        ("oirc", ("A08001851", OircType.agm, 1)),
+        ("oirc", ("A08001851", OircType.parity, None)),
+    ]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["governance", "iagc", "--nif", "A08001851", "--latest", "0"],
+        ["governance", "iarc", "--nif", "A08001851", "--latest", "0"],
+        ["governance", "oirc", "--nif", "A08001851", "--type", "agm", "--latest", "0"],
+        ["governance", "oirc", "--nif", "A08001851", "--type", "invalid"],
+    ],
+)
+def test_governance_rejects_invalid_options(args: list[str]) -> None:
+    assert runner.invoke(cli.app, args).exit_code != 0
+
+
+@pytest.mark.parametrize(
+    ("cmd", "attr"),
+    [
+        (["governance", "iagc", "--nif", "A08001851"], "fetch_iagc"),
+        (["governance", "iarc", "--nif", "A08001851"], "fetch_iarc"),
+        (["governance", "oirc", "--nif", "A08001851", "--type", "agm"], "fetch_oirc"),
+    ],
+)
+def test_governance_reports_service_errors(monkeypatch, cmd: list[str], attr: str) -> None:
+    for error in (
+        UpstreamError("CNMV request failed: 503"),
+        MalformedPageError("bad page"),
+        InvalidDocumentUrl("URL must use HTTPS on cnmv.es"),
+    ):
+        monkeypatch.setattr(
+            cli, attr, lambda *args, error=error, **kwargs: (_ for _ in ()).throw(error)
+        )
+        result = runner.invoke(cli.app, cmd)
+        assert result.exit_code == 1
+        assert str(error) in result.stderr
