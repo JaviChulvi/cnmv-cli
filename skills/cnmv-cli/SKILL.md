@@ -34,6 +34,9 @@ Use this repository's `cnmv` command to discover official annual filings, downlo
 terminal(command="uv run cnmv filing list --nif A08001851 --latest 2 --role consolidated_xhtml", timeout=120)
 terminal(command="uv run cnmv filing download --url 'https://www.cnmv.es/…' --output downloads/filing.xhtml --cache auto", timeout=360)
 terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/…' --newer-url 'https://www.cnmv.es/…' --database .cnmv-filing-delta", timeout=900)
+terminal(command="uv run cnmv warning search 'crypto' --source all --latest 10", timeout=120)
+terminal(command="uv run cnmv sanction list --latest 5", timeout=120)
+terminal(command="uv run cnmv entity list --registry esi --latest 10", timeout=120)
 ```
 
 ## Procedure
@@ -66,6 +69,12 @@ terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/�
    - Do not infer that a distance proves equality, financial importance, a numerical calculation, or an accounting restatement. Review the cited source text for any material conclusion.
    - Confirm both `older` and `newer` include non-empty `url`, a 64-character `sha256`, and positive `byte_count` values. Confirm `change_count >= len(changes)` and `len(changes) <= 100`.
    - Report the selected filing periods, registration numbers, document role, and the two SHA-256 values with any external comparison result.
+
+6. Query compliance registers when checking unauthorized entities, sanctions, or authorized firms.
+   - `cnmv warning search [QUERY] --source cnmv|foreign|all --latest N --max-pages N [--json] [--cache ...]` queries CNMV unauthorized-entity warnings (`tipo=1`) and foreign-regulator warnings (`tipo=6`). Omit `QUERY` to list latest warnings.
+   - `cnmv sanction list [--entity SUBSTRING] [--since YYYY-MM-DD] [--latest N] [--max-pages N] [--json] [--cache ...]` lists entries from the CNMV public sanctions register (`verRegSanciones.aspx`). Increase `--max-pages` (e.g. `20`) when searching older sanctions by `--entity`.
+   - `cnmv entity list --registry <slug> [--search SUBSTRING] [--latest N] [--max-pages N] [--json] [--cache ...]` lists authorized entities for `esi`, `esi-foreign`, `eafi`, `crowdfunding`, `roft`, `ecr`, or `sgeic`.
+   - All three commands emit JSON Lines by default (or a JSON array with `--json`) and validate all emitted CNMV URLs (`https://*.cnmv.es`).
 
 ## Error Handling
 
