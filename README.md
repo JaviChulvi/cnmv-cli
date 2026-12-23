@@ -119,3 +119,16 @@ LLM-generated narrative, or external services.
 ## See also
 
 - [catalejo](https://github.com/polfananas/catalejo) — Python library and MCP server for CNMV inside/relevant information (IP/OIR), net short positions, Art. 19 MAR insider transactions, and issuer ISINs.
+
+## Packaging & License
+
+`cnmv-cli` uses Hatchling packaging (`uv build`) and is distributed under the
+[MIT License](https://github.com/JaviChulvi/cnmv-cli/blob/main/LICENSE). Once published on PyPI, it can be run directly without a
+local checkout via `uvx --from cnmv-cli cnmv --help` or installed with
+`uv tool install cnmv-cli`.
+
+To run the full live CNMV test matrix locally:
+
+```console
+CNMV_LIVE_TESTS=1 uv run pytest -v tests/test_live*.py
+```
