@@ -103,3 +103,7 @@ days without repository activity.
 
 This MVP intentionally does not implement XBRL extraction, financial metrics,
 LLM-generated narrative, or external services.
+
+## See also
+
+- [catalejo](https://github.com/polfananas/catalejo) — Python library and MCP server for CNMV inside/relevant information (IP/OIR), net short positions, Art. 19 MAR insider transactions, and issuer ISINs.
