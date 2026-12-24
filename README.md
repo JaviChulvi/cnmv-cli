@@ -1,7 +1,9 @@
 # cnmv-cli
 
 A small Python CLI for listing, downloading, and comparing explicitly selected
-CNMV annual filings. It reads the official CNMV website directly.
+CNMV annual filings, plus querying corporate governance (IAGC), remuneration
+(IARC), and Other Regulated & Corporate Information (OIRC) filings. It reads
+the official CNMV website directly.
 
 ## Setup
 
@@ -140,6 +142,28 @@ Both `filing download`, `filing xbrl`, and `filing compare` support HTML/XHTML
 and ESEF ZIP packages (enforcing zip-slip, symlink, member-count, and
 decompressed-size caps) as well as the SHA-256 local cache (`--cache`,
 `--cache-dir`).
+
+## Corporate governance, remuneration & OIRC
+
+```console
+uv run cnmv governance iagc --nif A08001851 --latest 3
+uv run cnmv governance iagc --nif A08001851 --include-additional --latest 3
+uv run cnmv governance iarc --nif A08001851 --latest 3
+uv run cnmv governance oirc --nif A08001851 --type agm --latest 3
+```
+
+Each command emits JSON Lines; every returned record includes a required,
+CNMV-validated `https://*.cnmv.es` `document_url` that passes directly into
+`cnmv filing download`. Paginated queries follow up to 10 pages by default.
+- `governance iagc` lists Annual Corporate Governance Reports (and optional
+  `TipoInforme=1` additional rows via `--include-additional`), including
+  `modification_date`, `modified_sections`, and `extension` (either a
+  validated `https://*.cnmv.es` link, plain text, or `null`).
+- `governance iarc` lists Annual Director Remuneration Reports (`TipoInforme=6`).
+- `governance oirc` lists Other Regulated & Corporate Information by `--type`:
+  `gov-payments`, `home-state`, `share-rights`, `related-party`, `agm`,
+  `loyalty-regime`, `loyalty-register`, or `parity` (recognized CNMV empty
+  responses exit `0` with no lines).
 
 ## Development
 

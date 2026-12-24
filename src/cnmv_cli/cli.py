@@ -23,6 +23,7 @@ from .filings import (
     fetch_filings,
     filter_filings,
 )
+from .governance import OircType, fetch_iagc, fetch_iarc, fetch_oirc
 from .interim import fetch_interim_filings
 from .issuers import (
     DistributionBy,
@@ -42,8 +43,13 @@ filing_app = typer.Typer(
 issuer_app = typer.Typer(
     help="Inspect and discover CNMV issuers.", no_args_is_help=True
 )
+governance_app = typer.Typer(
+    help="Query corporate governance (IAGC), remuneration (IARC), and OIRC filings.",
+    no_args_is_help=True,
+)
 app.add_typer(filing_app, name="filing")
 app.add_typer(issuer_app, name="issuer")
+app.add_typer(governance_app, name="governance")
 
 CacheOption = Annotated[
     CacheMode,
@@ -59,6 +65,11 @@ CacheDirOption = Annotated[
         help="Cache directory (defaults to CNMV_CACHE_DIR or ~/.cache/cnmv-cli).",
     ),
 ]
+
+
+def _emit_jsonl(records: list[dict[str, object]]) -> None:
+    for record in records:
+        typer.echo(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
 
 
 def _parse_iso_date(value: str | None) -> date | None:
@@ -117,8 +128,7 @@ def filing_list(
         only_qualified=only_qualified,
         latest=latest,
     )
-    for filing in filtered:
-        typer.echo(json.dumps(filing, ensure_ascii=False, separators=(",", ":")))
+    _emit_jsonl(filtered)
 
 
 @filing_app.command("interim")
@@ -263,7 +273,6 @@ def issuer_info(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
 
-
 @issuer_app.command("list")
 def issuer_list(
     sector: str | None = typer.Option(
@@ -310,3 +319,70 @@ def issuer_search(
     except (InvalidDocumentUrl, UpstreamError, MalformedPageError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
+
+
+@governance_app.command("iagc")
+def governance_iagc(
+    nif: str = typer.Option(..., "--nif", help="Issuer tax identification number."),
+    include_additional: bool = typer.Option(
+        False,
+        "--include-additional",
+        help="Also query additional IAGC information (TipoInforme=1).",
+    ),
+    latest: int | None = typer.Option(
+        None,
+        "--latest",
+        min=1,
+        help="Return only the N most recent records.",
+    ),
+) -> None:
+    """List Corporate Governance Reports (IAGC) as JSON Lines."""
+    try:
+        records = fetch_iagc(
+            nif, include_additional=include_additional, latest=latest
+        )
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _emit_jsonl(records)
+
+
+@governance_app.command("iarc")
+def governance_iarc(
+    nif: str = typer.Option(..., "--nif", help="Issuer tax identification number."),
+    latest: int | None = typer.Option(
+        None,
+        "--latest",
+        min=1,
+        help="Return only the N most recent records.",
+    ),
+) -> None:
+    """List Director Remuneration Reports (IARC) as JSON Lines."""
+    try:
+        records = fetch_iarc(nif, latest=latest)
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _emit_jsonl(records)
+
+
+@governance_app.command("oirc")
+def governance_oirc(
+    nif: str = typer.Option(..., "--nif", help="Issuer tax identification number."),
+    oirc_type: OircType = typer.Option(
+        ..., "--type", help="Other Regulated & Corporate Information (OIRC) category."
+    ),
+    latest: int | None = typer.Option(
+        None,
+        "--latest",
+        min=1,
+        help="Return only the N most recent records.",
+    ),
+) -> None:
+    """List Other Regulated & Corporate Information (OIRC) filings as JSON Lines."""
+    try:
+        records = fetch_oirc(nif, oirc_type=oirc_type, latest=latest)
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _emit_jsonl(records)

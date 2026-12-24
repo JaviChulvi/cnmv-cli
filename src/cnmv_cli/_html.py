@@ -22,7 +22,8 @@ def element_text(element: html.HtmlElement) -> str:
 
 
 def normalize_label(value: str) -> str:
-    return re.sub(r"\s*\(\d+\)\s*$", "", strip_accents(value)).strip().casefold()
+    collapsed = " ".join(strip_accents(value).split())
+    return re.sub(r"\s*\(\d+\)\s*$", "", collapsed).strip().casefold()
 
 
 def parse_html(content: bytes) -> html.HtmlElement:
@@ -35,9 +36,9 @@ def parse_html(content: bytes) -> html.HtmlElement:
 
 
 def parse_data_th_table(
-    content: bytes, table_id: str
+    content: bytes | html.HtmlElement, table_id: str
 ) -> list[dict[str, html.HtmlElement]]:
-    document = parse_html(content)
+    document = content if isinstance(content, html.HtmlElement) else parse_html(content)
     tables = document.xpath("//table[@id=$table_id]", table_id=table_id)
     if not tables:
         raise MalformedPageError(f"CNMV page is missing the {table_id} table")
@@ -55,11 +56,20 @@ def parse_data_th_table(
     return rows
 
 
+def resolve_href(href: str | None, page_url: str) -> str | None:
+    cleaned = (href or "").strip()
+    if not cleaned or cleaned.startswith("#"):
+        return None
+    return urljoin(page_url, cleaned)
+
+
 def extract_links(cell: html.HtmlElement, page_url: str) -> list[tuple[str, str]]:
-    return [
-        (element_text(link), urljoin(page_url, link.get("href")))
-        for link in cell.xpath(".//a[@href]")
-    ]
+    links: list[tuple[str, str]] = []
+    for link in cell.xpath(".//a[@href]"):
+        resolved = resolve_href(link.get("href"), page_url)
+        if resolved is not None:
+            links.append((element_text(link), resolved))
+    return links
 
 
 def extract_hidden_inputs(document: html.HtmlElement) -> dict[str, str]:
