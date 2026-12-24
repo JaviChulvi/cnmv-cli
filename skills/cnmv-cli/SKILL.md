@@ -32,6 +32,7 @@ Use this repository's `cnmv` command to discover official annual filings, downlo
 
 ```text
 terminal(command="uv run cnmv filing list --nif A08001851 --latest 2 --role consolidated_xhtml", timeout=120)
+terminal(command="uv run cnmv filing interim --nif A08001851 --latest 3 --include-docs", timeout=120)
 terminal(command="uv run cnmv filing download --url 'https://www.cnmv.es/…' --output downloads/filing.xhtml --cache auto", timeout=360)
 terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/…' --newer-url 'https://www.cnmv.es/…' --database .cnmv-filing-delta", timeout=900)
 ```
@@ -41,8 +42,9 @@ terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/�
 1. Discover filings with `terminal(command="uv run cnmv filing list --nif <NIF>", timeout=120)`.
    - Treat stdout as JSON Lines: parse one JSON object per line, not one JSON array.
    - If stdout has no filing objects, stop and report that CNMV returned no filings for the supplied NIF. Do not construct a document URL.
-   - Confirm each usable record has `registration_number`, `period_end`, `publication_date`, `auditor`, `audit_flags`, and `documents`.
-   - Use `--year`, `--since YYYY-MM-DD`, `--latest N`, `--role <role>`, or `--only-qualified` to narrow results without losing full-history `audit_flags.auditor_changed`.
+   - Confirm each usable annual `filing list` record has `registration_number`, `period_end`, `publication_date`, `auditor`, `audit_flags`, and `documents`.
+   - Use `--year`, `--since YYYY-MM-DD`, `--latest N`, `--role <role>`, or `--only-qualified` to narrow `filing list` results without losing full-history `audit_flags.auditor_changed`.
+   - For interim financial reports (IFI), run `uv run cnmv filing interim --nif <NIF> [--since YYYY-MM-DD] [--latest N] [--include-docs]`. Each default record has `registration_number`, `publication_date`, `report_type`, and `detail_url`; adding `--include-docs` (applied after `--since`/`--latest`) adds period metadata (`period_start`, `period_end`, `fiscal_year`, `semester`/`quarter`) and `documents` (`pdf` / `xbrl_xml` URLs compatible with `filing download`).
 
 2. Select source documents deliberately.
    - For a consolidated annual-report delta, choose one `documents` entry whose `role` is `consolidated_xhtml` from each of two filings.

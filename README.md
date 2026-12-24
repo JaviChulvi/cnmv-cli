@@ -27,6 +27,21 @@ classified as `individual_xhtml`, `consolidated_xhtml`, or `consolidated_zip`.
 Optional filters: `--year <YYYY>`, `--since <YYYY-MM-DD>`, `--latest <N>`,
 `--role <role>`, and `--only-qualified`.
 
+## List interim financial reports (IFI)
+
+```console
+uv run cnmv filing interim --nif A08001851 --latest 3
+uv run cnmv filing interim --nif A08001851 --latest 3 --include-docs
+```
+
+Emits JSON Lines with `registration_number`, `publication_date`, `report_type`,
+and a validated CNMV `detail_url`. Optional filters `--since <YYYY-MM-DD>` (by
+`publication_date`) and `--latest <N>` run before `--include-docs` fetches each
+detail page for period metadata (`period_start`, `period_end`, `fiscal_year`,
+`semester`/`quarter`) and `documents` classified as `pdf` or `xbrl_xml` (each
+`url` works directly with `filing download`). Empty issuer results return no
+lines and exit `0`.
+
 ## Download a document
 
 Pass an explicit HTTPS URL found in the list output:
@@ -105,6 +120,7 @@ To run the same live check locally:
 
 ```console
 CNMV_LIVE_TESTS=1 uv run pytest -v -s tests/test_live.py
+CNMV_LIVE_TESTS=1 uv run pytest -v -s tests/test_live_interim.py
 ```
 
 No API keys or repository secrets are required. Results and failing commands
