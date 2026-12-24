@@ -70,3 +70,12 @@ def extract_links(cell: html.HtmlElement, page_url: str) -> list[tuple[str, str]
         if resolved is not None:
             links.append((element_text(link), resolved))
     return links
+
+
+def extract_hidden_inputs(document: html.HtmlElement) -> dict[str, str]:
+    return {
+        name: inp.get("value", "")
+        for inp in document.xpath("//input[@name]")
+        if (inp.get("type") or "").strip().casefold() == "hidden"
+        and (name := inp.get("name"))
+    }

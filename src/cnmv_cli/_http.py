@@ -273,13 +273,16 @@ def _request_error(exc: Exception, fallback_url: str) -> UpstreamError:
 def _open_response(
     url: str,
     *,
+    method: str = "GET",
     params: dict[str, str] | None = None,
+    data: dict[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
     min_interval: float | None = None,
 ) -> Iterator[tuple[httpx.Response, str]]:
     current_url = validate_cnmv_url(url)
     if params:
         current_url = validate_cnmv_url(str(httpx.URL(current_url, params=params)))
+    req_method, req_data = method, data
 
     with httpx.Client(
         transport=transport,
@@ -290,7 +293,7 @@ def _open_response(
         for _ in range(_MAX_REDIRECTS):
             _pace(min_interval, transport)
             try:
-                stream_cm = client.stream("GET", current_url)
+                stream_cm = client.stream(req_method, current_url, data=req_data)
                 response = stream_cm.__enter__()
             except (httpx.HTTPError, OSError) as exc:
                 raise _request_error(exc, current_url) from exc
@@ -302,6 +305,8 @@ def _open_response(
                     raise UpstreamError(
                         "CNMV request failed: redirect has no Location"
                     )
+                if req_method == "POST" and response.status_code in {301, 302, 303}:
+                    req_method, req_data = "GET", None
                 current_url = validate_cnmv_url(
                     urllib.parse.urljoin(current_url, location), final=True
                 )
@@ -360,6 +365,19 @@ def _check_content_length(
         )
 
 
+def _read_bounded_body(
+    response: httpx.Response, final_url: str, max_bytes: int
+) -> bytes:
+    expected_length = _parse_content_length(response.headers, max_bytes)
+    body = bytearray()
+    for chunk in _iter_response_bytes(response, final_url):
+        body.extend(chunk)
+        if len(body) > max_bytes:
+            raise UpstreamError("CNMV document exceeds the maximum size")
+    _check_content_length(response, expected_length, len(body), final_url)
+    return bytes(body)
+
+
 def fetch_page(
     url: str,
     *,
@@ -371,14 +389,21 @@ def fetch_page(
     with _open_response(
         url, params=params, transport=transport, min_interval=min_interval
     ) as (response, final_url):
-        expected_length = _parse_content_length(response.headers, max_bytes)
-        body = bytearray()
-        for chunk in _iter_response_bytes(response, final_url):
-            body.extend(chunk)
-            if len(body) > max_bytes:
-                raise UpstreamError("CNMV document exceeds the maximum size")
-        _check_content_length(response, expected_length, len(body), final_url)
-        return bytes(body), final_url
+        return _read_bounded_body(response, final_url, max_bytes), final_url
+
+
+def post_page(
+    url: str,
+    *,
+    data: dict[str, str],
+    max_bytes: int = MAX_PAGE_BYTES,
+    transport: httpx.BaseTransport | None = None,
+    min_interval: float | None = None,
+) -> tuple[bytes, str]:
+    with _open_response(
+        url, method="POST", data=data, transport=transport, min_interval=min_interval
+    ) as (response, final_url):
+        return _read_bounded_body(response, final_url, max_bytes), final_url
 
 
 def download_to_path(
