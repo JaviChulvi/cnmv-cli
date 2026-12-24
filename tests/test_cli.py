@@ -7,7 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from cnmv_cli import cli
-from cnmv_cli._http import CacheMode
+from cnmv_cli._http import CacheMode, InvalidDocumentUrl
 from cnmv_cli.filing_delta import CompareMode, DeltaStoreError
 from cnmv_cli.filings import MalformedPageError, UpstreamError
 
@@ -133,6 +133,84 @@ def test_filing_list_returns_nonzero_for_clear_service_errors(monkeypatch) -> No
 
         result = runner.invoke(cli.app, ["filing", "list", "--nif", "A12345678"])
 
+        assert result.exit_code == 1
+        assert str(error) in result.stderr
+
+
+def test_filing_interim_emits_jsonl_and_forwards_options(monkeypatch) -> None:
+    expected = [
+        {
+            "registration_number": "2026108797",
+            "publication_date": "30/07/2026",
+            "report_type": "I semestre de 2026 individual y consolidado",
+            "detail_url": "https://www.cnmv.es/portal/aldia/detalleifialdia.aspx?nreg=2026108797",
+            "documents": [
+                {
+                    "role": "pdf",
+                    "description": "Informe semestral",
+                    "url": "https://www.cnmv.es/webservices/verdocumento/ver?e=PDF1",
+                }
+            ],
+        }
+    ]
+    seen: list[tuple[str, bool, int | None, object]] = []
+
+    def fake_fetch(nif: str, *, include_docs: bool = False, latest=None, since=None):
+        seen.append((nif, include_docs, latest, since))
+        return expected
+
+    monkeypatch.setattr(cli, "fetch_interim_filings", fake_fetch)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "filing",
+            "interim",
+            "--nif",
+            "A08001851",
+            "--since",
+            "2026-01-01",
+            "--latest",
+            "2",
+            "--include-docs",
+        ],
+    )
+    assert result.exit_code == 0
+    assert [json.loads(line) for line in result.stdout.splitlines()] == expected
+
+    default_res = runner.invoke(
+        cli.app, ["filing", "interim", "--nif", "A08001851", "--no-include-docs"]
+    )
+    assert default_res.exit_code == 0
+    assert seen == [
+        ("A08001851", True, 2, cli.date(2026, 1, 1)),
+        ("A08001851", False, None, None),
+    ]
+
+
+def test_filing_interim_validates_args_and_handles_errors(monkeypatch) -> None:
+    bad_date = runner.invoke(
+        cli.app, ["filing", "interim", "--nif", "A08001851", "--since", "30/07/2026"]
+    )
+    assert bad_date.exit_code == 1
+    assert "YYYY-MM-DD" in bad_date.stderr
+
+    bad_latest = runner.invoke(
+        cli.app, ["filing", "interim", "--nif", "A08001851", "--latest", "0"]
+    )
+    assert bad_latest.exit_code != 0
+
+    for error in (
+        InvalidDocumentUrl("URL must use HTTPS on cnmv.es"),
+        UpstreamError("CNMV request failed: 503"),
+        MalformedPageError("missing table"),
+    ):
+        monkeypatch.setattr(
+            cli,
+            "fetch_interim_filings",
+            lambda *args, error=error, **kwargs: (_ for _ in ()).throw(error),
+        )
+        result = runner.invoke(cli.app, ["filing", "interim", "--nif", "A08001851"])
         assert result.exit_code == 1
         assert str(error) in result.stderr
 
