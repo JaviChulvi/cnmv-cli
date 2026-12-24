@@ -199,6 +199,36 @@ validates all `https://*.cnmv.es` document and history URLs, and returns empty
 output with exit `0` when an issuer has no records in that sub-register. Any
 returned `document_url` can be downloaded directly with `cnmv filing download`.
 
+## Compliance: warnings, sanctions & entity registers
+
+Search fraud warnings (CNMV unauthorized entities and foreign regulators):
+
+```console
+uv run cnmv warning search "crypto" --source all --latest 10
+uv run cnmv warning search --source cnmv --latest 5 --json
+```
+
+List entries from the CNMV public sanctions register:
+
+```console
+uv run cnmv sanction list --latest 5
+uv run cnmv sanction list --entity "Banco" --since 2024-01-01 --max-pages 18
+```
+
+List authorized entities from CNMV public registers (`esi`, `esi-foreign`,
+`eafi`, `crowdfunding`, `roft`, `ecr`, `sgeic`):
+
+```console
+uv run cnmv entity list --registry esi --latest 10
+uv run cnmv entity list --registry crowdfunding --search "Bolsa" --json
+uv run cnmv entity list --registry ecr --max-pages 2 --latest 10
+```
+
+All three compliance commands emit JSON Lines by default (or a single JSON array
+with `--json`), validate returned CNMV URLs (`https://*.cnmv.es`), bound
+pagination with `--max-pages` (default `5`), and support `--cache
+auto|only|refresh|off` (default `off` for live listings) and `--cache-dir`.
+
 ## Development
 
 ```console

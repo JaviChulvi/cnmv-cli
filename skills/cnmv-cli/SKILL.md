@@ -51,6 +51,9 @@ terminal(command="uv run cnmv ownership shareholders --nif A08001851 --latest 5"
 terminal(command="uv run cnmv ownership treasury --nif A08001851", timeout=120)
 terminal(command="uv run cnmv ownership holdings --nif A08001851", timeout=120)
 terminal(command="uv run cnmv ownership pacts --nif A08001851 --latest 5", timeout=120)
+terminal(command="uv run cnmv warning search 'crypto' --source all --latest 10", timeout=120)
+terminal(command="uv run cnmv sanction list --latest 5", timeout=120)
+terminal(command="uv run cnmv entity list --registry esi --latest 10", timeout=120)
 ```
 
 ## Procedure
@@ -110,6 +113,12 @@ terminal(command="uv run cnmv ownership pacts --nif A08001851 --latest 5", timeo
    - Run `terminal(command="uv run cnmv ownership <subcommand> --nif <NIF> [--latest N]", timeout=120)`.
    - Treat stdout as JSON Lines; an empty response with exit code `0` means CNMV reports no records for that sub-register.
    - Any returned `document_url` is validated against `https://*.cnmv.es` and can be downloaded via `cnmv filing download`.
+
+10. Query compliance registers when checking unauthorized entities, sanctions, or authorized firms.
+    - `cnmv warning search [QUERY] --source cnmv|foreign|all --latest N --max-pages N [--json] [--cache ...]` queries CNMV unauthorized-entity warnings (`tipo=1`) and foreign-regulator warnings (`tipo=6`). Omit `QUERY` to list latest warnings.
+    - `cnmv sanction list [--entity SUBSTRING] [--since YYYY-MM-DD] [--latest N] [--max-pages N] [--json] [--cache ...]` lists entries from the CNMV public sanctions register (`verRegSanciones.aspx`). Increase `--max-pages` (e.g. `20`) when searching older sanctions by `--entity`.
+    - `cnmv entity list --registry <slug> [--search SUBSTRING] [--latest N] [--max-pages N] [--json] [--cache ...]` lists authorized entities for `esi`, `esi-foreign`, `eafi`, `crowdfunding`, `roft`, `ecr`, or `sgeic`.
+    - All three commands emit JSON Lines by default (or a JSON array with `--json`) and validate all emitted CNMV URLs (`https://*.cnmv.es`).
 
 ## Error Handling
 
