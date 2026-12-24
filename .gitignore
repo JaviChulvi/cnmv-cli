@@ -3,3 +3,4 @@
 .cnmv-filing-delta/
 __pycache__/
 *.py[cod]
+dist/

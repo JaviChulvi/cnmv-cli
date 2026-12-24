@@ -1,7 +1,9 @@
 import concurrent.futures
 import contextlib
 import hashlib
+import io
 import sqlite3
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -296,3 +298,207 @@ def test_compare_preserves_visible_container_text_in_document_order(
     assert result["change_count"] == 1
     assert [change["new_text"] for change in result["changes"]] == ["Revenue 20"]
     assert result["changes"][0]["closest_old_text"] == "Revenue 4"
+
+
+def _ixbrl_doc(notes: list[tuple[str, str, str, str]]) -> bytes:
+    """Build a minimal iXBRL XHTML document from (concept, context_id, dim_member, text) tuples."""
+    ctxs = []
+    tags = []
+    for idx, (concept, ctx_id, dim, text) in enumerate(notes):
+        scen = (
+            f'<xbrli:scenario><xbrldi:explicitMember dimension="ifrs-full:Axis">{dim}</xbrldi:explicitMember></xbrli:scenario>'
+            if dim
+            else ""
+        )
+        ctxs.append(f'<xbrli:context id="{ctx_id}"><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period>{scen}</xbrli:context>')
+        tags.append(f'<p><ix:nonNumeric id="n{idx}" name="{concept}" contextRef="{ctx_id}">{text}</ix:nonNumeric></p>')
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml" '
+        'xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" '
+        'xmlns:xbrli="http://www.xbrl.org/2003/instance" '
+        'xmlns:xbrldi="http://xbrl.org/2006/xbrldi">'
+        f"<body><ix:header><ix:resources>{''.join(ctxs)}</ix:resources></ix:header>"
+        f"<div>{''.join(tags)}</div></body></html>"
+    ).encode()
+
+
+def _zip_bytes(name: str, content: bytes) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(name, content)
+    return buf.getvalue()
+
+
+def test_compare_filings_local_files_zip_and_blocks_mode(tmp_path: Path) -> None:
+    older_doc = _ixbrl_doc(
+        [
+            ("ifrs-full:NoteA", "c1", "", "Unchanged accounting policy."),
+            ("ifrs-full:NoteB", "c2", "ifrs-full:SegA", "Revenue grew 5 percent in Europe."),
+        ]
+    )
+    newer_doc = _ixbrl_doc(
+        [
+            ("ifrs-full:NoteA", "c1", "", "Unchanged accounting policy."),
+            ("ifrs-full:NoteB", "c2", "ifrs-full:SegA", "Revenue grew 15 percent in Europe."),
+            ("ifrs-full:NoteC", "c3", "", "New risk factor added."),
+        ]
+    )
+    older_zip = tmp_path / "older.zip"
+    newer_xhtml = tmp_path / "newer.xhtml"
+    older_zip.write_bytes(_zip_bytes("pkg/reports/acciona.html", older_doc))
+    newer_xhtml.write_bytes(newer_doc)
+
+    db_dir = tmp_path / "db"
+    text_result = filing_delta.compare_filings(
+        older_file=older_zip, newer_file=newer_xhtml, database=db_dir, mode="text"
+    )
+    assert text_result["older"]["path"] == str(older_zip)
+    assert text_result["older"]["sha256"] == hashlib.sha256(older_zip.read_bytes()).hexdigest()
+    assert text_result["change_count"] == 2
+
+    # Running blocks mode against the same db_dir does not collide with text mode's SQLite rows.
+    blocks_result = filing_delta.compare_filings(
+        older_file=older_zip, newer_file=newer_xhtml, database=db_dir, mode="blocks"
+    )
+    assert blocks_result["mode"] == "blocks"
+    assert blocks_result["change_count"] == 2
+    assert blocks_result["changes"][0]["concept"] == "ifrs-full:NoteB"
+    assert blocks_result["changes"][0]["dimensions"] == {"ifrs-full:Axis": "ifrs-full:SegA"}
+    assert blocks_result["changes"][0]["older_text"] == "Revenue grew 5 percent in Europe."
+    assert blocks_result["changes"][0]["new_text"] == "Revenue grew 15 percent in Europe."
+    assert 0 <= blocks_result["changes"][0]["distance"] < 1
+    assert blocks_result["changes"][1] == {
+        "concept": "ifrs-full:NoteC",
+        "dimensions": {},
+        "new_text": "New risk factor added.",
+        "older_text": None,
+        "distance": 1.0,
+    }
+
+
+def test_compare_filings_accepts_zip_urls(monkeypatch, tmp_path: Path) -> None:
+    older_zip = _zip_bytes("reports/old.html", b"<html><body><p>Old text</p></body></html>")
+    newer_zip = _zip_bytes("reports/new.xhtml", b"<html><body><p>New text</p></body></html>")
+
+    def fake_download(url: str, output: Path, **_kwargs) -> dict[str, object]:
+        data = older_zip if "old" in url else newer_zip
+        output.write_bytes(data)
+        return {
+            "final_url": url,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "byte_count": len(data),
+            "content_type": "application/zip",
+            "output_path": str(output),
+        }
+
+    monkeypatch.setattr(filing_delta, "download_document", fake_download)
+    result = filing_delta.compare_filings(
+        "https://www.cnmv.es/old.zip", "https://www.cnmv.es/new.zip", tmp_path / "db"
+    )
+    assert result["change_count"] == 1
+    assert result["changes"][0]["new_text"] == "New text"
+
+
+def test_resolve_year_urls_prefers_xhtml_and_falls_back_to_zip(monkeypatch) -> None:
+    filings = [
+        {
+            "registration_number": "2",
+            "period_end": "31/12/2025",
+            "publication_date": "01/03/2026",
+            "documents": [
+                {"role": "consolidated_xhtml", "url": "https://www.cnmv.es/2025.xhtml"},
+                {"role": "consolidated_zip", "url": "https://www.cnmv.es/2025.zip"},
+            ],
+        },
+        {
+            "registration_number": "1",
+            "period_end": "31/12/2024",
+            "publication_date": "01/03/2025",
+            "documents": [{"role": "consolidated_zip", "url": "https://www.cnmv.es/2024.zip"}],
+        },
+    ]
+    monkeypatch.setattr(filing_delta, "fetch_filings", lambda nif, transport=None: filings)
+    assert filing_delta.resolve_year_urls("A08001851", 2024, 2025) == (
+        "https://www.cnmv.es/2024.zip",
+        "https://www.cnmv.es/2025.xhtml",
+    )
+    with pytest.raises(filing_delta.UnsupportedDocumentError, match="2023"):
+        filing_delta.resolve_year_urls("A08001851", 2023, 2025)
+
+    # Chronological and range checks run before contacting CNMV.
+    monkeypatch.setattr(
+        filing_delta,
+        "fetch_filings",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not fetch")),
+    )
+    for older_y, newer_y in ((2025, 2025), (2025, 2024), (0, 2025), (2024, 10000)):
+        with pytest.raises(ValueError):
+            filing_delta.resolve_year_urls("A08001851", older_y, newer_y)
+
+
+def test_compare_blocks_namespace_identity_typed_dims_and_duplicate_keys(tmp_path: Path) -> None:
+    older = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml" '
+        b'xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" '
+        b'xmlns:xbrli="http://www.xbrl.org/2003/instance" '
+        b'xmlns:xbrldi="http://xbrl.org/2006/xbrldi" '
+        b'xmlns:ifrs="https://xbrl.ifrs.org/taxonomy/2023-03-23/ifrs-full" '
+        b'xmlns:ext="https://example.com/ns-old">'
+        b'<body><ix:header><ix:resources>'
+        b'<xbrli:context id="c1"><xbrli:period><xbrli:instant>2024-12-31</xbrli:instant></xbrli:period></xbrli:context>'
+        b'<xbrli:context id="t1"><xbrli:period><xbrli:instant>2024-12-31</xbrli:instant></xbrli:period>'
+        b'<xbrli:scenario><xbrldi:typedMember dimension="ifrs:Axis"><ifrs:A>1</ifrs:A><ifrs:B>2</ifrs:B></xbrldi:typedMember></xbrli:scenario></xbrli:context>'
+        b'<xbrli:context id="t_eq"><xbrli:period><xbrli:instant>2024-12-31</xbrli:instant></xbrli:period>'
+        b'<xbrli:scenario><xbrldi:typedMember dimension="ifrs:Axis"><ifrs:Code>A<!-- old -->B</ifrs:Code></xbrldi:typedMember></xbrli:scenario></xbrli:context>'
+        b'</ix:resources></ix:header>'
+        b'<ix:nonNumeric name="ifrs:SameNote" contextRef="c1">Policy v1</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ifrs:DupNote" contextRef="c1">Part A</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ifrs:DupNote" contextRef="c1">Part B</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ext:Custom" contextRef="c1">Old ns text</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ifrs:TypedNote" contextRef="t1">Typed old</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ifrs:TypedEq" contextRef="t_eq">Typed v1</ix:nonNumeric>'
+        b'</body></html>'
+    )
+    newer = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml" '
+        b'xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" '
+        b'xmlns:xbrli="http://www.xbrl.org/2003/instance" '
+        b'xmlns:xbrldi="http://xbrl.org/2006/xbrldi" '
+        b'xmlns:ifrs-full="https://xbrl.ifrs.org/taxonomy/2024-03-27/ifrs-full" '
+        b'xmlns:ext="https://example.com/ns-new">'
+        b'<body><ix:header><ix:resources>'
+        b'<xbrli:context id="c1"><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>'
+        b'<xbrli:context id="t1"><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period>'
+        b'<xbrli:scenario><xbrldi:typedMember dimension="ifrs-full:Axis"><ifrs-full:A>12</ifrs-full:A></xbrldi:typedMember></xbrli:scenario></xbrli:context>'
+        b'<xbrli:context id="t_eq"><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period>'
+        b'<xbrli:scenario><xbrldi:typedMember dimension="ifrs-full:Axis"><ifrs-full:Code>AB</ifrs-full:Code></xbrldi:typedMember></xbrli:scenario></xbrli:context>'
+        b'</ix:resources></ix:header>'
+        b'<ix:nonNumeric name="ifrs-full:SameNote" contextRef="c1">Policy v2</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ifrs-full:DupNote" contextRef="c1">Part A</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ifrs-full:DupNote" contextRef="c1">Part C</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ext:Custom" contextRef="c1">Old ns text</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ifrs-full:TypedNote" contextRef="t1">Typed old</ix:nonNumeric>'
+        b'<ix:nonNumeric name="ifrs-full:TypedEq" contextRef="t_eq">Typed v2</ix:nonNumeric>'
+        b'</body></html>'
+    )
+    old_f, new_f = tmp_path / "old.xhtml", tmp_path / "new.xhtml"
+    old_f.write_bytes(older)
+    new_f.write_bytes(newer)
+
+    res = filing_delta.compare_filings(older_file=old_f, newer_file=new_f, mode="blocks")
+    by_concept = {c["concept"]: c for c in res["changes"]}
+    # Different prefix + taxonomy date aligned; duplicate keys aggregated in document order.
+    assert by_concept["ifrs-full:SameNote"]["older_text"] == "Policy v1"
+    assert by_concept["ifrs-full:SameNote"]["new_text"] == "Policy v2"
+    assert by_concept["ifrs-full:DupNote"]["older_text"] == "Part A\nPart B"
+    assert by_concept["ifrs-full:DupNote"]["new_text"] == "Part A\nPart C"
+    # Equivalent typed values across prefixes/comments retain identical comparison identity.
+    assert by_concept["ifrs-full:TypedEq"]["older_text"] == "Typed v1"
+    assert by_concept["ifrs-full:TypedEq"]["new_text"] == "Typed v2"
+    # Same prefix `ext:` but different namespace URI -> treated as new block (older_text None).
+    assert by_concept["ext:Custom"]["older_text"] is None
+    # Structurally different typedMember (<A>1</A><B>2</B> vs <A>12</A>) -> kept distinct.
+    assert by_concept["ifrs-full:TypedNote"]["older_text"] is None

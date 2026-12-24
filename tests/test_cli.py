@@ -7,8 +7,8 @@ import pytest
 from typer.testing import CliRunner
 
 from cnmv_cli import cli
-from cnmv_cli._http import CacheMode
-from cnmv_cli.filing_delta import DeltaStoreError
+from cnmv_cli._http import CacheMode, InvalidDocumentUrl
+from cnmv_cli.filing_delta import CompareMode, DeltaStoreError
 from cnmv_cli.filings import MalformedPageError, UpstreamError
 
 runner = CliRunner()
@@ -138,6 +138,84 @@ def test_filing_list_returns_nonzero_for_clear_service_errors(monkeypatch) -> No
         assert str(error) in result.stderr
 
 
+def test_filing_interim_emits_jsonl_and_forwards_options(monkeypatch) -> None:
+    expected = [
+        {
+            "registration_number": "2026108797",
+            "publication_date": "30/07/2026",
+            "report_type": "I semestre de 2026 individual y consolidado",
+            "detail_url": "https://www.cnmv.es/portal/aldia/detalleifialdia.aspx?nreg=2026108797",
+            "documents": [
+                {
+                    "role": "pdf",
+                    "description": "Informe semestral",
+                    "url": "https://www.cnmv.es/webservices/verdocumento/ver?e=PDF1",
+                }
+            ],
+        }
+    ]
+    seen: list[tuple[str, bool, int | None, object]] = []
+
+    def fake_fetch(nif: str, *, include_docs: bool = False, latest=None, since=None):
+        seen.append((nif, include_docs, latest, since))
+        return expected
+
+    monkeypatch.setattr(cli, "fetch_interim_filings", fake_fetch)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "filing",
+            "interim",
+            "--nif",
+            "A08001851",
+            "--since",
+            "2026-01-01",
+            "--latest",
+            "2",
+            "--include-docs",
+        ],
+    )
+    assert result.exit_code == 0
+    assert [json.loads(line) for line in result.stdout.splitlines()] == expected
+
+    default_res = runner.invoke(
+        cli.app, ["filing", "interim", "--nif", "A08001851", "--no-include-docs"]
+    )
+    assert default_res.exit_code == 0
+    assert seen == [
+        ("A08001851", True, 2, cli.date(2026, 1, 1)),
+        ("A08001851", False, None, None),
+    ]
+
+
+def test_filing_interim_validates_args_and_handles_errors(monkeypatch) -> None:
+    bad_date = runner.invoke(
+        cli.app, ["filing", "interim", "--nif", "A08001851", "--since", "30/07/2026"]
+    )
+    assert bad_date.exit_code == 1
+    assert "YYYY-MM-DD" in bad_date.stderr
+
+    bad_latest = runner.invoke(
+        cli.app, ["filing", "interim", "--nif", "A08001851", "--latest", "0"]
+    )
+    assert bad_latest.exit_code != 0
+
+    for error in (
+        InvalidDocumentUrl("URL must use HTTPS on cnmv.es"),
+        UpstreamError("CNMV request failed: 503"),
+        MalformedPageError("missing table"),
+    ):
+        monkeypatch.setattr(
+            cli,
+            "fetch_interim_filings",
+            lambda *args, error=error, **kwargs: (_ for _ in ()).throw(error),
+        )
+        result = runner.invoke(cli.app, ["filing", "interim", "--nif", "A08001851"])
+        assert result.exit_code == 1
+        assert str(error) in result.stderr
+
+
 def test_filing_download_prints_json_provenance(monkeypatch, tmp_path) -> None:
     output = tmp_path / "report.zip"
     cache_dir = tmp_path / "cache"
@@ -219,14 +297,19 @@ def test_filing_compare_prints_json(monkeypatch, tmp_path) -> None:
     seen = []
 
     def fake_compare(
-        older_url: str,
-        newer_url: str,
+        older_url: str | None,
+        newer_url: str | None,
         database: Path,
         *,
+        older_file: Path | None = None,
+        newer_file: Path | None = None,
+        mode: CompareMode = CompareMode.text,
         cache_mode: CacheMode = CacheMode.off,
         cache_dir: Path | None = None,
     ):
-        seen.append((older_url, newer_url, database, cache_mode, cache_dir))
+        seen.append(
+            (older_url, newer_url, database, older_file, newer_file, mode, cache_mode, cache_dir)
+        )
         return expected
 
     monkeypatch.setattr(cli, "compare_filings", fake_compare)
@@ -252,11 +335,114 @@ def test_filing_compare_prints_json(monkeypatch, tmp_path) -> None:
             "https://www.cnmv.es/old.xhtml",
             "https://www.cnmv.es/new.xhtml",
             tmp_path / "db",
+            None,
+            None,
+            CompareMode.text,
             CacheMode.auto,
             cache_dir,
         )
     ]
     assert json.loads(result.stdout) == expected
+
+
+def test_filing_xbrl_cli_file_url_and_validation(monkeypatch, tmp_path: Path) -> None:
+    sample = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml" '
+        b'xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" '
+        b'xmlns:xbrli="http://www.xbrl.org/2003/instance">'
+        b'<body><ix:header><ix:resources>'
+        b'<xbrli:context id="c1"><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>'
+        b'<xbrli:unit id="u1"><xbrli:measure>iso4217:EUR</xbrli:measure></xbrli:unit>'
+        b'</ix:resources></ix:header>'
+        b'<ix:nonFraction name="ifrs-full:Revenue" contextRef="c1" unitRef="u1">100</ix:nonFraction>'
+        b'<ix:nonNumeric name="ifrs-full:Note" contextRef="c1">Hello</ix:nonNumeric>'
+        b'</body></html>'
+    )
+    xhtml_file = tmp_path / "filing.xhtml"
+    xhtml_file.write_bytes(sample)
+
+    res = runner.invoke(
+        cli.app, ["filing", "xbrl", "--file", str(xhtml_file), "--numeric-only", "--concept", "revenue"]
+    )
+    assert res.exit_code == 0
+    lines = [json.loads(line) for line in res.stdout.splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["kind"] == "numeric"
+    assert lines[0]["value"] == "100"
+
+    seen_url: list[tuple[str, str | None, str | None, CacheMode]] = []
+
+    def fake_from_url(url, *, concept=None, kind=None, cache_mode=CacheMode.off, cache_dir=None):
+        seen_url.append((url, concept, kind, cache_mode))
+        return [{"kind": "block", "concept": "ifrs-full:Note", "text": "Hi", "document_sha256": "0" * 64}]
+
+    monkeypatch.setattr(cli, "extract_facts_from_url", fake_from_url)
+    url_res = runner.invoke(
+        cli.app, ["filing", "xbrl", "--url", "https://www.cnmv.es/a.xhtml", "--blocks-only", "--cache", "only"]
+    )
+    assert url_res.exit_code == 0
+    assert seen_url == [("https://www.cnmv.es/a.xhtml", None, "block", CacheMode.only)]
+
+    for bad in (
+        ["filing", "xbrl"],
+        ["filing", "xbrl", "--url", "https://www.cnmv.es/a.xhtml", "--file", str(xhtml_file)],
+        ["filing", "xbrl", "--file", str(xhtml_file), "--numeric-only", "--blocks-only"],
+    ):
+        assert runner.invoke(cli.app, bad).exit_code == 1
+
+
+def test_filing_compare_cli_files_nif_years_and_validation(monkeypatch, tmp_path: Path) -> None:
+    seen = []
+
+    def fake_resolve(nif: str, older_year: int, newer_year: int):
+        if older_year >= newer_year:
+            raise ValueError("older year must be less than newer year")
+        return (f"https://www.cnmv.es/{nif}/{older_year}.xhtml", f"https://www.cnmv.es/{nif}/{newer_year}.xhtml")
+
+    def fake_compare(older_url, newer_url, database, **kwargs):
+        seen.append((older_url, newer_url, kwargs))
+        return {"mode": str(kwargs["mode"]), "change_count": 0, "changes": []}
+
+    monkeypatch.setattr(cli, "resolve_year_urls", fake_resolve)
+    monkeypatch.setattr(cli, "compare_filings", fake_compare)
+
+    res = runner.invoke(
+        cli.app, ["filing", "compare", "--nif", "A08001851", "--years", "2024", "2025", "--mode", "blocks"]
+    )
+    assert res.exit_code == 0
+    assert seen[-1][0] == "https://www.cnmv.es/A08001851/2024.xhtml"
+    assert seen[-1][1] == "https://www.cnmv.es/A08001851/2025.xhtml"
+    assert seen[-1][2]["mode"] == CompareMode.blocks
+
+    f1, f2 = tmp_path / "old.xhtml", tmp_path / "new.xhtml"
+    res2 = runner.invoke(
+        cli.app, ["filing", "compare", "--older-file", str(f1), "--newer-file", str(f2), "--mode", "blocks"]
+    )
+    assert res2.exit_code == 0
+    assert seen[-1][2]["older_file"] == f1
+    assert seen[-1][2]["newer_file"] == f2
+
+    # Exercise real centralized year validation through CLI without network.
+    monkeypatch.undo()
+    from cnmv_cli import filing_delta
+
+    monkeypatch.setattr(
+        filing_delta,
+        "fetch_filings",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not fetch")),
+    )
+    for bad in (
+        ["filing", "compare"],
+        ["filing", "compare", "--older-url", "https://www.cnmv.es/a"],
+        ["filing", "compare", "--older-file", str(f1)],
+        ["filing", "compare", "--nif", "A08001851"],
+        ["filing", "compare", "--nif", "A08001851", "--years", "2025", "2025"],
+        ["filing", "compare", "--nif", "A08001851", "--years", "2025", "2024"],
+        ["filing", "compare", "--nif", "A08001851", "--years", "0", "2025"],
+        ["filing", "compare", "--older-url", "https://www.cnmv.es/a", "--newer-file", str(f2)],
+    ):
+        assert runner.invoke(cli.app, bad).exit_code == 1
 
 
 @pytest.mark.parametrize(
