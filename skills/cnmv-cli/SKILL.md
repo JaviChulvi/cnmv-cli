@@ -31,8 +31,8 @@ Use this repository's `cnmv` command to discover official annual filings, downlo
 ## Quick Reference
 
 ```text
-terminal(command="uv run cnmv filing list --nif A08001851", timeout=120)
-terminal(command="uv run cnmv filing download --url 'https://www.cnmv.es/…' --output downloads/filing.xhtml", timeout=360)
+terminal(command="uv run cnmv filing list --nif A08001851 --latest 2 --role consolidated_xhtml", timeout=120)
+terminal(command="uv run cnmv filing download --url 'https://www.cnmv.es/…' --output downloads/filing.xhtml --cache auto", timeout=360)
 terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/…' --newer-url 'https://www.cnmv.es/…' --database .cnmv-filing-delta", timeout=900)
 ```
 
@@ -41,7 +41,8 @@ terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/�
 1. Discover filings with `terminal(command="uv run cnmv filing list --nif <NIF>", timeout=120)`.
    - Treat stdout as JSON Lines: parse one JSON object per line, not one JSON array.
    - If stdout has no filing objects, stop and report that CNMV returned no filings for the supplied NIF. Do not construct a document URL.
-   - Confirm each usable record has `registration_number`, `period_end`, `publication_date`, `auditor`, and `documents`.
+   - Confirm each usable record has `registration_number`, `period_end`, `publication_date`, `auditor`, `audit_flags`, and `documents`.
+   - Use `--year`, `--since YYYY-MM-DD`, `--latest N`, `--role <role>`, or `--only-qualified` to narrow results without losing full-history `audit_flags.auditor_changed`.
 
 2. Select source documents deliberately.
    - For a consolidated annual-report delta, choose one `documents` entry whose `role` is `consolidated_xhtml` from each of two filings.
@@ -51,12 +52,13 @@ terminal(command="uv run cnmv filing compare --older-url 'https://www.cnmv.es/�
 
 3. Download when a stable local copy or independently verifiable provenance is needed.
    - Run `terminal(command="uv run cnmv filing download --url '<CNMV XHTML URL>' --output downloads/<issuer>-<period>.xhtml", timeout=360)`.
+   - Use `--cache auto|only|refresh|off` (default `auto`) and `--cache-dir` (or `CNMV_CACHE_DIR`) to control the local SHA-256-verified cache.
    - Use a new task-specific output path. If the requested output already exists, do not replace it unless the task explicitly authorizes overwrite.
    - Parse its one JSON object and retain `final_url`, `sha256`, `byte_count`, `content_type`, and `output_path` with any downstream result.
 
 4. Compare two selected XHTML filings.
    - Run `terminal(command="uv run cnmv filing compare --older-url '<OLDER_XHTML_URL>' --newer-url '<NEWER_XHTML_URL>' --database .cnmv-filing-delta", timeout=900)`.
-   - Use a task-specific `--database` directory for isolated runs. Reuse one directory only for repeated analysis of the same source documents; collections are content-SHA-256-scoped, so a changed document is not silently reused.
+   - Use a task-specific `--database` directory for isolated runs. Reuse one directory only for repeated analysis of the same source documents; SQLite `delta.sqlite3` rows are content-SHA-256-scoped and integrity-checked, so a changed document is not silently reused.
    - Parse stdout as one JSON object. It contains `older`, `newer`, `change_count`, and `changes`.
 
 5. Interpret and verify results before reporting them.
@@ -89,4 +91,4 @@ For a live end-to-end check, first call `filing list`, retain the selected metad
 - CNMV's listing page can expose the same issuer under hyphenated and compact `A`-prefixed NIF forms; `filing list` tries the alternate representation for this pattern. Do not normalize other NIF forms yourself.
 - Treat output fields as current CNMV source data, not a normalized securities master.
 - The comparison is a visible-text delta, not a line diff: document layout/chunk boundaries can cause a substantially rewritten section to produce many entries.
-- Chroma persistence is local state, not a shared service. Do not commit database directories or present them as durable evidence without source URLs, selected-filing metadata, and hashes.
+- SQLite persistence (`delta.sqlite3`) and the local SHA-256 cache are local state, not a shared service. Do not commit database or cache directories or present them as durable evidence without source URLs, selected-filing metadata, and hashes.
