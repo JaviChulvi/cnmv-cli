@@ -9,6 +9,7 @@ import re
 import sqlite3
 import struct
 import tempfile
+import time
 from collections.abc import Sequence
 from itertools import zip_longest
 from pathlib import Path
@@ -158,28 +159,41 @@ def _open_db(database: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(
         database / _DB_FILENAME, timeout=30.0, isolation_level=None
     )
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS documents (
-            document_sha256 TEXT PRIMARY KEY,
-            document_url TEXT NOT NULL,
-            byte_count INTEGER NOT NULL,
-            chunk_count INTEGER NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS chunks (
-            document_sha256 TEXT NOT NULL,
-            chunk_index INTEGER NOT NULL,
-            text TEXT NOT NULL,
-            embedding BLOB NOT NULL,
-            PRIMARY KEY (document_sha256, chunk_index)
-        )
-        """
-    )
+    try:
+        conn.execute("PRAGMA busy_timeout=30000;")
+        for attempt in range(10):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS documents (
+                        document_sha256 TEXT PRIMARY KEY,
+                        document_url TEXT NOT NULL,
+                        byte_count INTEGER NOT NULL,
+                        chunk_count INTEGER NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS chunks (
+                        document_sha256 TEXT NOT NULL,
+                        chunk_index INTEGER NOT NULL,
+                        text TEXT NOT NULL,
+                        embedding BLOB NOT NULL,
+                        PRIMARY KEY (document_sha256, chunk_index)
+                    )
+                    """
+                )
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" not in msg and "busy" not in msg) or attempt == 9:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
