@@ -1,6 +1,32 @@
 [project]
 name = "cnmv-cli"
 version = "0.1.0"
+description = "Command-line access to official CNMV filings and disclosures."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Javier Chulvi" }]
+keywords = [
+    "cnmv",
+    "spain",
+    "esef",
+    "xbrl",
+    "filings",
+    "financial-data",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Office/Business :: Financial",
+]
 requires-python = ">=3.11"
 dependencies = [
     "httpx[http2]>=0.28.1",
@@ -8,8 +34,13 @@ dependencies = [
     "typer>=0.27.2",
 ]
 
+[project.urls]
+Homepage = "https://github.com/JaviChulvi/cnmv-cli"
+Repository = "https://github.com/JaviChulvi/cnmv-cli"
+Issues = "https://github.com/JaviChulvi/cnmv-cli/issues"
+
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project.scripts]
