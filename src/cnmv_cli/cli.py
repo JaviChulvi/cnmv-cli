@@ -32,6 +32,7 @@ from .issuers import (
     fetch_issuers,
     search_issuers,
 )
+from .ownership import fetch_ownership
 from .prospectuses import ProspectusKind, fetch_prospectuses
 from .xbrl import XbrlError, extract_facts, extract_facts_from_url
 
@@ -52,10 +53,28 @@ prospectus_app = typer.Typer(
     help="List capital markets prospectuses and book-entry registrations.",
     no_args_is_help=True,
 )
+ownership_app = typer.Typer(
+    help="Query ownership, treasury shares, cross-holdings, and shareholder pacts.",
+    no_args_is_help=True,
+)
 app.add_typer(filing_app, name="filing")
 app.add_typer(issuer_app, name="issuer")
 app.add_typer(governance_app, name="governance")
 app.add_typer(prospectus_app, name="prospectus")
+app.add_typer(ownership_app, name="ownership")
+
+NifOption = Annotated[
+    str,
+    typer.Option("--nif", help="Issuer tax identification number."),
+]
+LatestOption = Annotated[
+    int | None,
+    typer.Option(
+        "--latest",
+        min=1,
+        help="Return only the N most recent matching records.",
+    ),
+]
 
 CacheOption = Annotated[
     CacheMode,
@@ -416,3 +435,36 @@ def prospectus_list(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     _emit_jsonl(records)
+
+
+def _emit_ownership(kind: str, nif: str, latest: int | None) -> None:
+    try:
+        records = fetch_ownership(kind, nif, latest=latest)
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _emit_jsonl(records)
+
+
+@ownership_app.command("shareholders")
+def ownership_shareholders(nif: NifOption, latest: LatestOption = None) -> None:
+    """List significant shareholder notifications as JSON Lines."""
+    _emit_ownership("shareholders", nif, latest)
+
+
+@ownership_app.command("treasury")
+def ownership_treasury(nif: NifOption, latest: LatestOption = None) -> None:
+    """List treasury share (autocartera) notifications as JSON Lines."""
+    _emit_ownership("treasury", nif, latest)
+
+
+@ownership_app.command("holdings")
+def ownership_holdings(nif: NifOption, latest: LatestOption = None) -> None:
+    """List listed companies in which the issuer holds a stake as JSON Lines."""
+    _emit_ownership("holdings", nif, latest)
+
+
+@ownership_app.command("pacts")
+def ownership_pacts(nif: NifOption, latest: LatestOption = None) -> None:
+    """List shareholder pact communications as JSON Lines."""
+    _emit_ownership("pacts", nif, latest)

@@ -24,6 +24,7 @@ def test_help_lists_filing_and_issuer_and_governance_commands() -> None:
     assert "issuer" in result.stdout
     assert "governance" in result.stdout
     assert "prospectus" in result.stdout
+    assert "ownership" in result.stdout
 
 
 def test_filing_list_emits_json_lines_by_default(monkeypatch) -> None:
@@ -723,3 +724,49 @@ def test_prospectus_list_returns_nonzero_on_errors(monkeypatch, error: Exception
     result = runner.invoke(cli.app, ["prospectus", "list", "--nif", "A08001851"])
     assert result.exit_code == 1
     assert str(error) in result.stderr
+
+
+@pytest.mark.parametrize("subcommand", ["shareholders", "treasury", "holdings", "pacts"])
+def test_ownership_subcommands_emit_jsonl_and_pass_latest(
+    monkeypatch, subcommand: str
+) -> None:
+    records = [{"kind": subcommand, "filing_date": "10/08/2026"}]
+    seen: list[tuple[str, str, int | None]] = []
+
+    def fake_fetch(kind: str, nif: str, *, latest: int | None = None):
+        seen.append((kind, nif, latest))
+        return records
+
+    monkeypatch.setattr(cli, "fetch_ownership", fake_fetch)
+    result = runner.invoke(
+        cli.app, ["ownership", subcommand, "--nif", "A08001851", "--latest", "2"]
+    )
+    assert result.exit_code == 0
+    assert seen == [(subcommand, "A08001851", 2)]
+    assert [json.loads(line) for line in result.stdout.splitlines()] == records
+
+
+def test_ownership_empty_and_error_handling(monkeypatch) -> None:
+    monkeypatch.setattr(cli, "fetch_ownership", lambda *a, **kw: [])
+    empty = runner.invoke(cli.app, ["ownership", "holdings", "--nif", "A28015865"])
+    assert empty.exit_code == 0
+    assert empty.stdout == ""
+
+    bad_latest = runner.invoke(
+        cli.app, ["ownership", "pacts", "--nif", "A08001851", "--latest", "0"]
+    )
+    assert bad_latest.exit_code != 0
+
+    for error in (
+        UpstreamError("CNMV request failed: 503"),
+        MalformedPageError("missing list"),
+        cli.InvalidDocumentUrl("URL must use HTTPS on cnmv.es"),
+    ):
+        monkeypatch.setattr(
+            cli,
+            "fetch_ownership",
+            lambda *a, error=error, **kw: (_ for _ in ()).throw(error),
+        )
+        res = runner.invoke(cli.app, ["ownership", "treasury", "--nif", "A08001851"])
+        assert res.exit_code == 1
+        assert str(error) in res.stderr

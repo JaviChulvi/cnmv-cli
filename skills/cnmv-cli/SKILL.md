@@ -47,6 +47,10 @@ terminal(command="uv run cnmv governance iarc --nif A08001851 --latest 3", timeo
 terminal(command="uv run cnmv governance oirc --nif A08001851 --type agm --latest 3", timeout=120)
 terminal(command="uv run cnmv prospectus list --nif A08001851 --kind all", timeout=120)
 terminal(command="uv run cnmv prospectus list --nif A08001851 --kind admission --latest 2", timeout=120)
+terminal(command="uv run cnmv ownership shareholders --nif A08001851 --latest 5", timeout=120)
+terminal(command="uv run cnmv ownership treasury --nif A08001851", timeout=120)
+terminal(command="uv run cnmv ownership holdings --nif A08001851", timeout=120)
+terminal(command="uv run cnmv ownership pacts --nif A08001851 --latest 5", timeout=120)
 ```
 
 ## Procedure
@@ -101,6 +105,11 @@ terminal(command="uv run cnmv prospectus list --nif A08001851 --kind admission -
    - `--kind` accepts `admission`, `issuance`, `book-entry`, or `all` (default); `--latest N` returns the N most recent matching records.
    - Treat stdout as JSON Lines. Valid empty CNMV responses produce zero lines (exit 0). All emitted document and detail URLs are validated HTTPS `cnmv.es` URLs; pass downloadable `documents[*].url` values to `cnmv filing download` when a local PDF copy is needed.
    - Pagination follows CNMV GET `?page=` links up to 10 pages per kind.
+
+9. Query ownership structure when needed (`shareholders`, `treasury`, `holdings`, `pacts`).
+   - Run `terminal(command="uv run cnmv ownership <subcommand> --nif <NIF> [--latest N]", timeout=120)`.
+   - Treat stdout as JSON Lines; an empty response with exit code `0` means CNMV reports no records for that sub-register.
+   - Any returned `document_url` is validated against `https://*.cnmv.es` and can be downloaded via `cnmv filing download`.
 
 ## Error Handling
 

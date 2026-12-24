@@ -181,6 +181,24 @@ CNMV-validated `https://*.cnmv.es` `document_url` that passes directly into
   `loyalty-regime`, `loyalty-register`, or `parity` (recognized CNMV empty
   responses exit `0` with no lines).
 
+## Ownership structure
+
+Query significant shareholders, treasury shares (`autocartera`), listed
+cross-holdings, and shareholder pacts (`pactos parasociales`) as JSON Lines:
+
+```console
+uv run cnmv ownership shareholders --nif A08001851
+uv run cnmv ownership treasury --nif A08001851
+uv run cnmv ownership holdings --nif A08001851
+uv run cnmv ownership pacts --nif A08001851 --latest 5
+```
+
+Each command resolves the issuer's session-scoped register link from CNMV's
+`ps_ac_ini.aspx` page (trying compact and hyphenated `A`-prefixed NIF forms),
+validates all `https://*.cnmv.es` document and history URLs, and returns empty
+output with exit `0` when an issuer has no records in that sub-register. Any
+returned `document_url` can be downloaded directly with `cnmv filing download`.
+
 ## Development
 
 ```console
