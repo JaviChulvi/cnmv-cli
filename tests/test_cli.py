@@ -11,6 +11,7 @@ from cnmv_cli._http import CacheMode, InvalidDocumentUrl
 from cnmv_cli.filing_delta import CompareMode, DeltaStoreError
 from cnmv_cli.filings import MalformedPageError, UpstreamError
 from cnmv_cli.governance import OircType
+from cnmv_cli.prospectuses import ProspectusKind
 
 runner = CliRunner()
 
@@ -22,6 +23,7 @@ def test_help_lists_filing_and_issuer_and_governance_commands() -> None:
     assert "filing" in result.stdout
     assert "issuer" in result.stdout
     assert "governance" in result.stdout
+    assert "prospectus" in result.stdout
 
 
 def test_filing_list_emits_json_lines_by_default(monkeypatch) -> None:
@@ -641,3 +643,83 @@ def test_governance_reports_service_errors(monkeypatch, cmd: list[str], attr: st
         result = runner.invoke(cli.app, cmd)
         assert result.exit_code == 1
         assert str(error) in result.stderr
+
+
+def test_prospectus_list_emits_jsonl_and_forwards_options(monkeypatch) -> None:
+    records = [
+        {
+            "kind": "admission",
+            "registration_date": "02/03/2023",
+            "registration_number": "138966",
+            "title": "CÉDULAS HIPOTECARIAS",
+            "documents": [],
+        }
+    ]
+    seen: list[tuple[str, ProspectusKind, int | None]] = []
+
+    def fake_fetch(nif: str, *, kind: ProspectusKind, latest: int | None):
+        seen.append((nif, kind, latest))
+        return records
+
+    monkeypatch.setattr(cli, "fetch_prospectuses", fake_fetch)
+    result = runner.invoke(
+        cli.app,
+        ["prospectus", "list", "--nif", "A08001851", "--kind", "admission", "--latest", "2"],
+    )
+
+    assert result.exit_code == 0
+    assert seen == [("A08001851", ProspectusKind.admission, 2)]
+    assert [json.loads(line) for line in result.stdout.splitlines()] == records
+
+    seen.clear()
+    default_result = runner.invoke(cli.app, ["prospectus", "list", "--nif", "A08001851"])
+    assert default_result.exit_code == 0
+    assert seen == [("A08001851", ProspectusKind.all, None)]
+
+    monkeypatch.setattr(cli, "fetch_prospectuses", lambda *args, **kwargs: [])
+    empty_result = runner.invoke(cli.app, ["prospectus", "list", "--nif", "Z99999999"])
+    assert empty_result.exit_code == 0
+    assert empty_result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--kind", "opa"],
+        ["--latest", "0"],
+        ["--latest", "-2"],
+    ],
+)
+def test_prospectus_list_rejects_invalid_kind_and_latest(
+    monkeypatch, bad_args: list[str]
+) -> None:
+    called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(cli, "fetch_prospectuses", fail_if_called)
+    result = runner.invoke(cli.app, ["prospectus", "list", "--nif", "A08001851", *bad_args])
+    assert result.exit_code == 2
+    assert not called
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        UpstreamError("CNMV request failed: 503"),
+        MalformedPageError("missing table"),
+        InvalidDocumentUrl("URL must use HTTPS on cnmv.es"),
+    ],
+)
+def test_prospectus_list_returns_nonzero_on_errors(monkeypatch, error: Exception) -> None:
+    monkeypatch.setattr(
+        cli,
+        "fetch_prospectuses",
+        lambda *args, **kwargs: (_ for _ in ()).throw(error),
+    )
+    result = runner.invoke(cli.app, ["prospectus", "list", "--nif", "A08001851"])
+    assert result.exit_code == 1
+    assert str(error) in result.stderr

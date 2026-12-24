@@ -32,6 +32,7 @@ from .issuers import (
     fetch_issuers,
     search_issuers,
 )
+from .prospectuses import ProspectusKind, fetch_prospectuses
 from .xbrl import XbrlError, extract_facts, extract_facts_from_url
 
 app = typer.Typer(
@@ -47,9 +48,14 @@ governance_app = typer.Typer(
     help="Query corporate governance (IAGC), remuneration (IARC), and OIRC filings.",
     no_args_is_help=True,
 )
+prospectus_app = typer.Typer(
+    help="List capital markets prospectuses and book-entry registrations.",
+    no_args_is_help=True,
+)
 app.add_typer(filing_app, name="filing")
 app.add_typer(issuer_app, name="issuer")
 app.add_typer(governance_app, name="governance")
+app.add_typer(prospectus_app, name="prospectus")
 
 CacheOption = Annotated[
     CacheMode,
@@ -383,6 +389,30 @@ def governance_oirc(
     try:
         records = fetch_oirc(nif, oirc_type=oirc_type, latest=latest)
     except (InvalidDocumentUrl, UpstreamError, MalformedPageError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _emit_jsonl(records)
+
+
+@prospectus_app.command("list")
+def prospectus_list(
+    nif: str = typer.Option(..., "--nif", help="Issuer tax identification number."),
+    kind: ProspectusKind = typer.Option(
+        ProspectusKind.all,
+        "--kind",
+        help="Prospectus kind: admission, issuance, book-entry, or all.",
+    ),
+    latest: int | None = typer.Option(
+        None,
+        "--latest",
+        min=1,
+        help="Return only the N most recent matching records.",
+    ),
+) -> None:
+    """List capital markets prospectuses (excluding OPAs) as JSON Lines."""
+    try:
+        records = fetch_prospectuses(nif, kind=kind, latest=latest)
+    except (InvalidDocumentUrl, UpstreamError, MalformedPageError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     _emit_jsonl(records)
