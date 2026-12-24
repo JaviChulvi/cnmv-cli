@@ -14,11 +14,12 @@ from cnmv_cli.filings import MalformedPageError, UpstreamError
 runner = CliRunner()
 
 
-def test_help_lists_filing_commands() -> None:
+def test_help_lists_filing_and_issuer_commands() -> None:
     result = runner.invoke(cli.app, ["--help"])
 
     assert result.exit_code == 0
     assert "filing" in result.stdout
+    assert "issuer" in result.stdout
 
 
 def test_filing_list_emits_json_lines_by_default(monkeypatch) -> None:
@@ -475,3 +476,55 @@ def test_filing_compare_handles_store_and_sqlite_errors_cleanly(
     )
     assert result.exit_code == 1
     assert str(error) in result.stderr
+
+
+def test_issuer_commands_emit_json_and_handle_errors(monkeypatch) -> None:
+    info = {
+        "nif": "A08001851",
+        "lei": "54930002KP75TLLLNO21",
+        "short_name": "ACCIONA",
+        "sector": "CONSTRUCCIÓN",
+        "share_capital": "54.856.653,00 €",
+        "source_url": "https://www.cnmv.es/portal/Consultas/ee/datosgenerales?nif=A08001851",
+    }
+    monkeypatch.setattr(cli, "fetch_issuer_info", lambda nif: info)
+    res_info = runner.invoke(cli.app, ["issuer", "info", "--nif", "A08001851"])
+    assert res_info.exit_code == 0
+    assert json.loads(res_info.stdout) == info
+
+    issuers = [{"nif": "A08001851", "name": "ACCIONA, S.A.", "detail_url": "https://www.cnmv.es/x"}]
+    seen_sectors: list[str | None] = []
+    monkeypatch.setattr(
+        cli, "fetch_issuers", lambda *, sector=None: (seen_sectors.append(sector), issuers)[1]
+    )
+    res_list = runner.invoke(cli.app, ["issuer", "list", "--sector", "construccion"])
+    assert res_list.exit_code == 0
+    assert seen_sectors == ["construccion"]
+    assert [json.loads(line) for line in res_list.stdout.splitlines()] == issuers
+
+    dist = [{"group": "CONSTRUCCIÓN", "madrid": 8, "barcelona": 8, "bilbao": 8, "valencia": 8, "sibe": 7, "total_market": 8}]
+    monkeypatch.setattr(cli, "fetch_issuer_distribution", lambda *, by: dist)
+    res_dist = runner.invoke(cli.app, ["issuer", "distribution", "--by", "sector"])
+    assert res_dist.exit_code == 0
+    assert [json.loads(line) for line in res_dist.stdout.splitlines()] == dist
+
+    seen_search: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        cli,
+        "search_issuers",
+        lambda query, *, all_entities=False: (
+            seen_search.append((query, all_entities)),
+            [{"entity_id": "A08000143", "name": "BANCO DE SABADELL, S.A.", "nif": "A08000143"}],
+        )[1],
+    )
+    res_search = runner.invoke(cli.app, ["issuer", "search", "Sabadell", "--all-entities"])
+    assert res_search.exit_code == 0
+    assert seen_search == [("Sabadell", True)]
+    assert json.loads(res_search.stdout)["nif"] == "A08000143"
+
+    monkeypatch.setattr(
+        cli, "fetch_issuers", lambda *, sector=None: (_ for _ in ()).throw(ValueError("unknown CNMV sector: foo"))
+    )
+    res_err = runner.invoke(cli.app, ["issuer", "list", "--sector", "foo"])
+    assert res_err.exit_code == 1
+    assert "unknown CNMV sector: foo" in res_err.stderr
